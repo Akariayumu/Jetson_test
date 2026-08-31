@@ -1,0 +1,96 @@
+board:
+  name: auto
+
+environment:
+  enabled: true
+  auto_install: true
+  cuda_package: nvidia-jetpack
+  apt_update_timeout: 300
+  apt_install_timeout: 3600
+  gpu_burn_repository: https://github.com/wilicc/gpu-burn.git
+  gpu_burn_revision: master
+  gpu_burn_source_dir: /opt/src/gpu-burn
+  # Default target is Jetson Orin (compute capability 8.7 / JetPack 6.x).
+  gpu_burn_compute: 87
+
+tests:
+  system:
+    enabled: true
+
+  dmesg:
+    enabled: true
+    rules:
+      - pattern: "kernel panic|PCIe Bus Error|I/O error|NETDEV WATCHDOG|uncorr_err"
+        level: fatal
+      - pattern: "timeout|controller reset"
+        level: warning
+      - pattern: "known harmless BSP message"
+        level: ignore
+
+  pcie:
+    enabled: true
+    # Add board-specific expectations, for example:
+    # devices:
+    #   - name: nvme
+    #     match: "Non-Volatile memory controller"
+    #     min_speed_gts: 8
+    #     min_width: 4
+
+  nvme:
+    enabled: false
+    devices:
+      - name: system
+        device: /dev/nvme0n1
+        max_media_errors: 0
+        max_temperature: 85
+        # fio is disabled until a safe, mounted test file is configured.
+        fio:
+          enabled: false
+          file: /mnt/nvme/factory_test.bin
+          rw: read
+          duration: 10
+          size: 256M
+          min_read_mbps: 1000
+
+  usb:
+    enabled: false
+    ports: []
+
+  ethernet:
+    enabled: false
+    interfaces:
+      - name: eth0
+        expected_speed: 1000
+        # server: 192.168.100.1
+        # duration: 10
+        # min_tx_mbps: 850
+        # min_rx_mbps: 850
+
+  cpu:
+    enabled: false
+    duration: 30
+    workers: 0
+
+  memory:
+    enabled: false
+    duration: 30
+    workers: 2
+    bytes: 60%
+
+  thermal:
+    enabled: true
+    default_max_c: 90
+
+  gpu_stress:
+    enabled: false
+    # Built automatically from https://github.com/wilicc/gpu-burn.
+    executable: /opt/jetson-gpu-burn/gpu_burn
+    duration: 600
+    sample_interval_ms: 1000
+    min_sample_ratio: 0.8
+    min_gpu_utilization_avg: 80
+    max_gpu_temperature_c: 85
+    # Tutorial uses nvpmodel mode 2 and jetson_clocks --fan. This changes
+    # machine state, so it remains opt-in.
+    configure_power: false
+    nvpmodel_mode: 2
