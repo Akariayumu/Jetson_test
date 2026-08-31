@@ -23,6 +23,10 @@ cd Jetson_test
 0. 退出
 ```
 
+进入菜单前会自动执行只读启动自检，检查 sudo、网络、磁盘空间、JetPack、
+CUDA/NVCC、TensorRT、功耗监控工具及压力测试工具。缺失项显示为提醒，但不
+阻断菜单操作；需要依赖的具体功能仍会在执行时再次检查。
+
 也可以非交互执行：
 
 ```bash
@@ -138,6 +142,10 @@ temperature_curve.csv
 raw/gpu_burn.txt
 raw/stress_cpu.txt
 ```
+
+未提供 `--sn` 时，产测程序会自动读取 `/proc/device-tree/serial-number`，并
+将其用于报告内容和 artifacts 目录名；只有设备树也没有序列号时才回退为
+`UNKNOWN`。命令行 `--sn` 始终优先于自动读取值。
 
 ## 直接运行产测框架
 

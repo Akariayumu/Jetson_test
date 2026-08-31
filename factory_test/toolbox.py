@@ -61,6 +61,7 @@ class Toolbox:
         if not sys.stdin.isatty():
             print("jetson-toolbox: 非交互模式请使用 --action", file=sys.stderr)
             return 2
+        self.preflight()
         while True:
             self._print_menu()
             try:
@@ -123,6 +124,35 @@ class Toolbox:
             return input(f"{prompt} [y/N] ").strip().lower() in {"y", "yes"}
         except EOFError:
             return False
+
+    def preflight(self) -> None:
+        """Show a read-only readiness snapshot without blocking menu actions."""
+        checks: list[tuple[str, str, str]] = []
+        checks.append((
+            "管理权限",
+            "PASS" if os.geteuid() == 0 or shutil.which("sudo") else "WARN",
+            "当前为 root" if os.geteuid() == 0 else ("sudo 可用" if shutil.which("sudo") else "未找到 sudo"),
+        ))
+        online = _capture(["curl", "-sS", "-o", "/dev/null", "-w", "online", "--connect-timeout", "3", "https://github.com"])
+        checks.append(("网络连接", "PASS" if online == "online" else "WARN", "GitHub 可访问" if online == "online" else "当前不可访问 GitHub"))
+        disk = shutil.disk_usage(str(self.project_root))
+        disk_ok = disk.free >= 5 * 1024**3
+        checks.append(("磁盘空间", "PASS" if disk_ok else "WARN", f"可用 {_human_bytes(disk.free)}" + ("" if disk_ok else "（建议至少 5 GiB）")))
+        jetpack_major = detect_jetpack_major()
+        checks.append((
+            "JetPack/L4T", "PASS" if jetpack_major in {6, 7} else "WARN",
+            f"JetPack {jetpack_major}" if jetpack_major else "未识别受支持版本",
+        ))
+        nvcc = self._find_nvcc()
+        checks.append(("CUDA/NVCC", "PASS" if nvcc else "WARN", nvcc or "未找到 nvcc"))
+        tensorrt_ok = self._find_trtexec() is not None and Path("/usr/include/aarch64-linux-gnu/NvInfer.h").is_file()
+        checks.append(("TensorRT", "PASS" if tensorrt_ok else "WARN", "运行时和开发文件可用" if tensorrt_ok else "trtexec 或 NvInfer.h 缺失"))
+        power_missing = [name for name in ("nvpmodel", "jetson_clocks", "tegrastats") if shutil.which(name) is None]
+        checks.append(("功耗/监控", "PASS" if not power_missing else "WARN", "工具齐全" if not power_missing else "缺少 " + ", ".join(power_missing)))
+        burn = Path("/opt/jetson-gpu-burn/gpu_burn")
+        stress_missing = [name for name, available in (("gpu_burn", burn.is_file()), ("stress-ng", shutil.which("stress-ng") is not None)) if not available]
+        checks.append(("压力测试", "PASS" if not stress_missing else "WARN", "工具齐全" if not stress_missing else "缺少 " + ", ".join(stress_missing)))
+        print("\n" + _format_preflight(checks))
 
     def system_info(self) -> int:
         if self.args.dry_run:
@@ -582,6 +612,27 @@ def _format_info_panel(title: str, sections: list[tuple[str, list[tuple[str, str
                 content = (prefix if index == 0 else continuation) + part
                 lines.append("│" + _pad(content, inner) + "│")
     lines.append("╰" + "─" * inner + "╯")
+    return "\n".join(lines)
+
+
+def _format_preflight(checks: list[tuple[str, str, str]], width: int = 76) -> str:
+    symbols = {"PASS": "✓", "WARN": "!", "FAIL": "✗"}
+    inner = width - 2
+    lines = [
+        "╭" + "─" * inner + "╮",
+        "│" + _pad("  启动自检（只读，不阻断操作）", inner) + "│",
+        "├" + "─" * inner + "┤",
+    ]
+    for name, status, detail in checks:
+        content = f"  {symbols.get(status, '?')}  " + _pad(name, 14) + f"{status:<5}  {detail}"
+        lines.append("│" + _pad(content, inner) + "│")
+    passed = sum(status == "PASS" for _, status, _ in checks)
+    warned = sum(status == "WARN" for _, status, _ in checks)
+    lines.extend([
+        "├" + "─" * inner + "┤",
+        "│" + _pad(f"  汇总：{passed} 项通过，{warned} 项提醒", inner) + "│",
+        "╰" + "─" * inner + "╯",
+    ])
     return "\n".join(lines)
 
 

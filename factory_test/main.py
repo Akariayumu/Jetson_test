@@ -46,7 +46,7 @@ TEST_TYPES = {
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Jetson carrier-board factory test")
-    parser.add_argument("--sn", default="UNKNOWN", help="device serial number")
+    parser.add_argument("--sn", help="device serial number (defaults to device-tree serial)")
     parser.add_argument("--board", help="carrier board model")
     parser.add_argument("--revision", default="unknown", help="carrier board revision")
     parser.add_argument("--config", help="YAML configuration path")
@@ -74,11 +74,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise ConfigError("--gpu-duration must be a positive number of seconds")
             config.setdefault("tests", {}).setdefault("gpu_stress", {})["duration"] = args.gpu_duration
         board = args.board or str(config.get("board", {}).get("name", "unknown"))
-        output_dir = _create_output_dir(Path(args.output), args.sn)
+        serial_number = _resolve_serial_number(args.sn)
+        output_dir = _create_output_dir(Path(args.output), serial_number)
         _configure_logging(output_dir / "factory.log", args.debug)
-        logging.info("config=%s board=%s sn=%s", config_path, board, args.sn)
+        logging.info("config=%s board=%s sn=%s", config_path, board, serial_number)
         ctx = TestContext(
-            serial_number=args.sn,
+            serial_number=serial_number,
             board_name=board,
             board_revision=args.revision,
             config=config,
@@ -113,7 +114,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         tests = [TEST_TYPES[name](config["tests"].get(name, {}), commands) for name in selected]
         if not tests:
             raise ConfigError("no tests selected")
-        print(f"Jetson Factory Test {__version__}\nBoard : {board} {args.revision}\nSN    : {args.sn}\n")
+        print(f"Jetson Factory Test {__version__}\nBoard : {board} {args.revision}\nSN    : {serial_number}\n")
         FactoryTestRunner(ctx, tests).run()
         report = build_report(ctx)
         report_path = output_dir / "result.json"
@@ -175,6 +176,23 @@ def _create_output_dir(root: Path, serial: str) -> Path:
     path = root.expanduser().resolve() / f"{safe_serial}-{stamp}"
     path.mkdir(parents=True, exist_ok=False)
     return path
+
+
+def _resolve_serial_number(explicit: str | None, paths: Sequence[Path] | None = None) -> str:
+    if explicit and explicit.strip():
+        return explicit.strip()
+    candidates = paths or (
+        Path("/proc/device-tree/serial-number"),
+        Path("/sys/firmware/devicetree/base/serial-number"),
+    )
+    for path in candidates:
+        try:
+            value = path.read_text(encoding="utf-8", errors="replace").replace("\x00", "").strip()
+        except OSError:
+            continue
+        if value:
+            return value
+    return "UNKNOWN"
 
 
 def _configure_logging(path: Path, debug: bool) -> None:

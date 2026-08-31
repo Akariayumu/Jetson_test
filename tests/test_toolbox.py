@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from factory_test.toolbox import Toolbox, _format_info_panel, jetpack_major_from, parse_args
+from factory_test.toolbox import Toolbox, _format_info_panel, _format_preflight, jetpack_major_from, parse_args
 
 
 def test_toolbox_action_parsing():
@@ -19,6 +19,16 @@ def test_system_info_panel_formats_sections_and_cjk_width():
     assert "◆ 设备" in panel
     assert "Jetson Orin Nano" in panel
     assert len(set(widths)) == 1
+
+
+def test_preflight_panel_shows_status_and_summary():
+    panel = _format_preflight([
+        ("CUDA/NVCC", "PASS", "/usr/local/cuda/bin/nvcc"),
+        ("网络连接", "WARN", "当前不可访问 GitHub"),
+    ])
+    assert "✓" in panel
+    assert "!" in panel
+    assert "1 项通过，1 项提醒" in panel
 
 
 def test_basic_stress_duration_defaults_to_ten_minutes(monkeypatch):
