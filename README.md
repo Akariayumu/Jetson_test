@@ -1,187 +1,174 @@
 # Jetson Factory Test
 
-面向 NVIDIA Jetson 载板的配置驱动产测框架（当前为 V0.4）。
+面向 NVIDIA Jetson 的环境配置、YOLO 演示和硬件压力测试工具，当前版本为
+V0.4。
 
-## 数字菜单工具箱
-
-不带参数运行启动脚本会进入数字菜单：
+## 快速启动
 
 ```bash
+git clone https://github.com/Akariayumu/Jetson_test.git
+cd Jetson_test
 ./start_factory_test.sh
 ```
 
-菜单提供 Jetson/JetPack/CUDA 信息、Ubuntu 换源（自动备份且不修改 NVIDIA
-源）、基础开发环境、YOLO C++/TensorRT 工作区、10 分钟 CPU/GPU 双烤、
-其他压力测试和网络诊断。Python YOLO 入口会自动识别 JetPack：JetPack 6
-暂不自动安装；JetPack 7 使用隔离环境和 `uv` 安装 CUDA 版 PyTorch、
-torchvision 与 Ultralytics，并在完成后执行真实 CUDA 运算验证。
+当前交互菜单只保留以下功能：
 
-安装项目后也可以通过命令或非交互方式调用：
-
-```bash
-jetson-toolbox
-jetson-toolbox --action info
-jetson-toolbox --action base --yes
-jetson-toolbox --action yolo-cpp --workspace ~/jetson-workspace
-jetson-toolbox --action yolo-python --python-index tuna
-jetson-toolbox --action info
-jetson-toolbox --action basic-test
-jetson-toolbox --action base --dry-run
+```text
+1. 查看 Jetson / JetPack / CUDA 信息
+2. 切换 Ubuntu 软件源（保留 NVIDIA 源）
+3. 安装基础开发和诊断环境
+4. 创建 YOLO Python 虚拟环境（自动识别 JetPack）
+5. 创建 YOLO C++ / TensorRT 环境
+6. 运行 CPU/GPU 双烤并记录温度曲线（默认 10 分钟）
+0. 退出
 ```
 
-压力测试会再次确认；换源前会为每个修改的 Ubuntu 源文件建立带时间戳的
-备份。YOLO C++ 环境会验证 CUDA、TensorRT 和 OpenCV，并生成独立 CMake
-工作区，默认位置为 `~/jetson-workspace/yolo-cpp`。
+也可以非交互执行：
 
-JetPack 7 的 Python 环境默认使用 PyPI，也可通过 `--python-index tuna` 或
-`--python-index aliyun` 切换镜像。CUDA 验证失败时操作会返回失败，不会把
-CPU 版 PyTorch 误报为可用环境。默认环境位于
-`~/jetson-workspace/yolo-python/.venv`。
+```bash
+python3 -m factory_test.toolbox --action info
+python3 -m factory_test.toolbox --action base --yes
+python3 -m factory_test.toolbox --action yolo-python --python-index tuna
+python3 -m factory_test.toolbox --action yolo-cpp --workspace ~/jetson-workspace
+python3 -m factory_test.toolbox --action basic-test --duration-minutes 5 --yes
+```
 
-如果该虚拟环境已经存在，工具会先验证 `torch`、Ultralytics、CUDA 可用性
-及一次实际 CUDA 张量运算；验证通过便跳过重复安装。随后下载/复用官方
-`yolov8n.pt` 和 `bus.jpg`，执行一张图片的 GPU 推理。标注图片与包含模型
-加载、预处理、推理、后处理和总耗时的 JSON 位于：
+## 系统信息
+
+菜单第 1 项以结构化面板显示：
+
+- Jetson 型号、序列号、内核和 CPU 核心数
+- JetPack、L4T、CUDA、NVCC 和 TensorRT 版本
+- 当前 nvpmodel 功耗模式
+- 内存及根分区使用情况
+
+长型号会自动换行，缺失项目明确显示“未检测到”或“未安装”。
+
+## 基础环境
+
+菜单第 3 项安装 JetPack、编译工具、OpenCV、Python、硬件诊断及压力测试
+依赖。菜单第 5 项也会先检查 `cmake`、Ninja、C++ 编译器、NVCC、OpenCV、
+TensorRT 和 `trtexec`；缺失时会询问是否自动安装。
+
+Ubuntu 换源前会备份被修改的 Ubuntu 源文件，并保留 NVIDIA Jetson 软件源。
+
+## YOLO Python
+
+菜单第 4 项自动识别 JetPack。JetPack 7 使用独立虚拟环境和 `uv` 安装
+PyTorch、torchvision 与 Ultralytics；JetPack 6 当前不自动改动 Python
+环境。
+
+工具会验证 PyTorch CUDA、执行预热和正式图片推理，并确认模型确实位于
+`cuda:0`。默认输出为：
 
 ```text
 ~/jetson-workspace/yolo-python/demo_output/bus_yolov8n.jpg
 ~/jetson-workspace/yolo-python/demo_output/yolov8_benchmark.json
 ```
 
-演示会先执行一次 CUDA 预热，再对第二次推理计时；同时检查模型参数确实位于
-`cuda:0`。若 PyTorch wheel 未包含设备的原生架构（例如 Orin 的 `sm_87`），
-结果会标记为 `PASS_WITH_COMPATIBILITY_WARNING`，而不是静默宣称完全兼容。
+## YOLO C++ / TensorRT
 
-YOLO C++ 环境也会执行模型级验证：优先加载已有
-`models/yolov8n_fp16.engine`；若不存在或与当前 TensorRT/GPU 不兼容，则
-下载官方 `yolov8n.onnx`，通过 `trtexec --fp16` 重新构建 engine，然后以
-随机输入执行恰好一次 GPU 推理。`trtexec` 会在终端显示延迟，结构化时序及
-层信息分别保存到：
+菜单第 5 项创建真正的端到端 C++ 推理工作区，不只是环境检查。流程包括：
+
+1. 准备 YOLOv8n ONNX/FP16 TensorRT engine。
+2. 下载 Ultralytics 官方 `bus.jpg`。
+3. 使用 OpenCV 完成 letterbox、RGB 转换、归一化和 NCHW 排列。
+4. 使用 CUDA/TensorRT 10 `enqueueV3` 执行预热和正式推理。
+5. 解析标准 YOLOv8 输出、置信度过滤、分类别 NMS 和坐标还原。
+6. 绘制类别、置信度和检测框，保存图片及结构化 JSON。
+
+默认结果位置：
 
 ```text
+~/jetson-workspace/yolo-cpp/demo_output/bus_yolov8n_cpp.jpg
+~/jetson-workspace/yolo-cpp/demo_output/bus_yolov8n_cpp.jpg.json
 ~/jetson-workspace/yolo-cpp/demo_output/tensorrt_times.json
 ~/jetson-workspace/yolo-cpp/demo_output/tensorrt_layers.json
 ```
 
-仓库同时包含一套已经验证的预构建模型：
+仓库包含适用于 Orin `sm_87`、JetPack 7.2.1、CUDA 13.2 和 TensorRT
+10.16.2 的已验证 ONNX/engine。工具校验 SHA-256；engine 不兼容时会从 ONNX
+在本机重建。
 
-```text
-models/tensorrt/orin-sm87-jp7.2-trt10.16.2/yolov8n.onnx
-models/tensorrt/orin-sm87-jp7.2-trt10.16.2/yolov8n_fp16.engine
-models/tensorrt/orin-sm87-jp7.2-trt10.16.2/manifest.json
+CMake 配置会：
+
+- 默认传入 `CMAKE_CUDA_ARCHITECTURES=87`，其他 GPU 可用 `--cuda-arch` 覆盖。
+- 从 `/usr/local/cuda/bin/nvcc` 等位置自动查找 NVCC，不要求修改 `PATH`。
+- 使用 `cmake --fresh` 清理生成缓存，避免旧的 `COMPILER-NOTFOUND` 影响构建。
+
+## CPU/GPU 双烤
+
+菜单第 6 项允许手动输入分钟数，直接回车默认 10 分钟：
+
+```bash
+python3 -m factory_test.toolbox \
+  --action basic-test \
+  --duration-minutes 10 \
+  --yes
 ```
 
-它面向 Orin `sm_87`、JetPack 7.2.1、CUDA 13.2 和 TensorRT 10.16.2。
-第 5 项会下载官方 `bus.jpg`，执行完整的 C++ OpenCV 预处理、TensorRT
-推理、YOLOv8 输出解析、分类别 NMS 和画框，并把检测图片保存到
-`~/jetson-workspace/yolo-cpp/demo_output/bus_yolov8n_cpp.jpg`。
-YOLO C++ 配置会显式使用 `CMAKE_CUDA_ARCHITECTURES=87`，并自动修复旧构建
-目录中遗留的空缓存；其他 GPU 可用 `--cuda-arch` 覆盖。工具还会从
-`/usr/local/cuda/bin/nvcc` 等 Jetson 常见位置查找 CUDA 编译器并把绝对路径
-传给 CMake，不要求用户额外修改 `PATH`。
-每次配置使用 CMake 的 `--fresh` 模式，只清理生成的 CMake 缓存，避免先前
-配置中断留下的 `COMPILER-NOTFOUND` 或空编译特性继续影响下一次构建。
-用户 `git clone` 后，工具会校验 SHA-256，再尝试反序列化并推理；匹配便直接
-使用，不匹配则用同目录 ONNX 在用户设备上重建，避免错误复用二进制 engine。
+测试同时运行 `stress-ng` 与 `gpu_burn`，并每秒采集：
 
-菜单第 6 项会提示填写压测时间（单位为分钟，直接回车默认 10 分钟），并通过
-`sudo` 同时运行 `stress-ng` 与 `gpu_burn`。也可在非交互模式中使用
-`--duration-minutes 5` 指定时间。开始前
-用 `jetson_clocks --store` 保存当前状态，再以 `jetson_clocks --fan` 锁定
-CPU/GPU/EMC 最大频率并将风扇开到最大，结束或异常退出后执行 `--restore`。
-每秒 tegrastats 原始记录和 `temperature_curve.csv` 会与 JSON 报告一起保存
-；测试结束时终端还会显示 GPU/CPU 温度迷你曲线、MAX、P90 和配置阈值，
-JSON 中保存 `temperature.<zone>.max_c` 与 `temperature.<zone>.p90_c`。
-在本次 `artifacts/` 目录中；终端同时每秒打印 CPU/GPU 利用率、所有温区
-温度和 VDD_IN 输入功耗。
+- CPU/GPU 利用率
+- RAM 使用量
+- CPU、GPU、SoC、TJ 等温区
+- VDD 输入和各电源轨功耗
+- GPU GFLOP/s 与计算错误
 
-## 快速开始
+`strict_duration: true` 会为 CUDA 初始化预留 `startup_grace`（默认 10 秒），
+到达“设置时间 + 初始化时间”后终止整个 gpu_burn 进程组，避免 CUDA 清理
+阶段长期拖延。利用率只按有效压测窗口判定，温度和功耗峰值仍覆盖完整过程。
+
+测试结束时终端直接显示温度迷你曲线：
+
+```text
+温度曲线 (°C)
+  GPU ▁▂▄▅▆▇██▆▄▂  MAX=63.1  P90=62.4  阈值=85.0
+  CPU ▁▂▃▄▅▆▇▆▄▂▁  MAX=61.3  P90=60.8  阈值=90.0
+```
+
+报告保存在独立的 `artifacts/<SN>-<时间>/` 目录，包括：
+
+```text
+result.json
+commands.log
+factory.log
+tegrastats_gpu_stress.log
+temperature_curve.csv
+raw/gpu_burn.txt
+raw/stress_cpu.txt
+```
+
+## 直接运行产测框架
+
+安装为 Python 项目：
 
 ```bash
 python3 -m pip install -e .
 factory-test --config configs/default.yaml --output ./artifacts
 ```
 
-也可以直接通过启动脚本运行，所有参数都会原样传递给产测程序：
-
-```bash
-./start_factory_test.sh --board C1902 --sn C1902-000123
-./start_factory_test.sh --list-tests
-```
-
-在 Jetson 上执行完整的硬件检查通常需要 root 权限：
+常用命令：
 
 ```bash
 sudo factory-test --board C1902 --sn C1902-000123
-```
-
-如果以普通用户交互运行且检测到缺少环境依赖，程序会询问是否立即通过
-`sudo` 安装并继续。非交互运行不会等待输入。
-
-启动时程序会根据本次启用的模块检查环境。缺少的 apt 软件包会自动安装；
-GPU 压测启用时还会自动安装 JetPack/CUDA，并获取、编译和安装 gpu_burn。
-首次准备 CUDA 环境可能耗时较长且需要网络连接。离线或维护场景可以使用：
-
-```bash
-factory-test --no-prepare-env --only system
-```
-
-默认从维护中的 `wilicc/gpu-burn` 获取源码，并以 `compute_87` 构建，适配
-Jetson Orin 及 JetPack 6.2 的 CUDA 12.6。配置成旧版 Jetson fork 时，其中
-写死的 `compute_50` 也会在构建前自动修正；如用于其他 GPU，可通过
-`gpu_burn_compute` 配置覆盖。
-
-可用参数：
-
-```bash
-factory-test --help
+sudo factory-test --config configs/C1902.yaml --only gpu_stress --gpu-duration 300
 factory-test --only system,dmesg
 factory-test --skip ethernet
 factory-test --list-tests
+factory-test --no-prepare-env --only system
 ```
 
-每次运行会创建独立目录，生成 `result.json`、`factory.log`、
-`commands.log` 以及原始命令输出。程序退出码为 0 表示最终 PASS，1 表示
-存在 FAIL/ERROR，2 表示启动或配置错误。
+退出码含义：
 
-## 已实现模块
+- `0`：PASS（允许存在 WARN）
+- `1`：存在 FAIL 或 ERROR
+- `2`：启动、参数或配置错误
 
-- system、dmesg、PCIe、Ethernet
-- NVMe 枚举、SMART 和可选文件级 fio
-- USB 枚举、拓扑、链路速度和可选文件级 fio
-- CPU/内存 stress-ng 验证
-- Linux thermal zone 温度阈值检查
-- 10 分钟 CUDA gpu_burn 压测及 tegrastats 指标采集
-
-fio 不接受 `/dev/*` 裸设备。测试文件默认必须已经存在；写入负载还需在
-对应配置中明确设置 `allow_write: true`。
-
-## CUDA 压力测试
-
-使用支持现代 CUDA Driver API 的 `wilicc/gpu-burn`。正常通过
-`sudo factory-test` 启动时会自动完成以下环境准备；也可以手动执行：
+## 开发验证
 
 ```bash
-git clone https://github.com/wilicc/gpu-burn.git
-cd gpu-burn
-make COMPUTE=87
-sudo install -d /opt/jetson-gpu-burn
-sudo install -m 0755 gpu_burn /opt/jetson-gpu-burn/gpu_burn
-sudo install -m 0644 compare.fatbin /opt/jetson-gpu-burn/compare.fatbin
+python3 -m pytest -q
+python3 -m compileall -q factory_test
+git diff --check
 ```
-
-随后运行：
-
-```bash
-sudo factory-test --config configs/C1902.yaml --only gpu_stress --sn TEST-001
-```
-
-可用 `--gpu-duration 300` 临时把 GPU 压测改为 300 秒，而无需修改 YAML。
-
-默认持续 600 秒，每秒采集 GPU/CPU 利用率、RAM、各温区温度和 VDD
-指标。`strict_duration: true` 会在“设定时间 + `startup_grace`（默认 10 秒
-CUDA 初始化时间）”到达时终止整个 `gpu_burn` 进程组，避免 CUDA 清理阶段
-继续拖延测试；GPU 利用率从检测到实际负载后开始统计。
-功耗，汇总最小值、最大值及平均值写入 `result.json`，原始数据保存在
-`tegrastats_gpu_stress.log`。`configure_power` 会执行 `nvpmodel -m 2` 和
-`jetson_clocks --fan`，只应为对应 SOM 验证模式编号后启用。
