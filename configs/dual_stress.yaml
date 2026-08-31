@@ -15,6 +15,9 @@ tests:
     enabled: true
     executable: /opt/jetson-gpu-burn/gpu_burn
     duration: 600
+    strict_duration: true
+    startup_grace: 10
+    timeout_grace: 120
     cpu_stress: true
     cpu_workers: 0
     sample_interval_ms: 1000

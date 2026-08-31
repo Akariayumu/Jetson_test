@@ -86,6 +86,9 @@ tests:
     # Built automatically from https://github.com/wilicc/gpu-burn.
     executable: /opt/jetson-gpu-burn/gpu_burn
     duration: 600
+    strict_duration: true
+    startup_grace: 10
+    timeout_grace: 120
     sample_interval_ms: 1000
     min_sample_ratio: 0.8
     min_gpu_utilization_avg: 80

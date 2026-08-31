@@ -1,13 +1,13 @@
-# Jetson YOLO C++ workspace
+# Jetson YOLOv8 C++ / TensorRT inference
 
-This workspace verifies the CUDA, TensorRT and OpenCV C++ toolchain supplied by
-JetPack 6.2. Run the generated checker with:
+This workspace performs end-to-end YOLOv8 image inference: OpenCV letterbox
+preprocessing, TensorRT execution, YOLOv8 output decoding, class-aware NMS,
+box drawing, output-image saving and JSON reporting.
 
 ```bash
-./build/jetson_yolo_env_check
+./build/yolo_infer models/yolov8n_fp16.engine data/bus.jpg \
+  demo_output/bus_yolov8n_cpp.jpg
 ```
 
-Place exported ONNX or TensorRT engine files in `models/`. YOLO preprocessing,
-binding shapes and output decoding depend on the chosen YOLO family and export
-settings, so the runner must be matched to that model rather than guessing a
-layout.
+Optional arguments set confidence and NMS thresholds (defaults: 0.25 and 0.45).
+The runner validates static NCHW FP32 input and standard YOLOv8 output layout.

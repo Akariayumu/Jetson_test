@@ -1,4 +1,10 @@
-from factory_test.utils.tegrastats import format_live_sample, parse_tegrastats_line, save_samples_csv, summarize_samples
+from factory_test.utils.tegrastats import (
+    format_live_sample,
+    format_temperature_chart,
+    parse_tegrastats_line,
+    save_samples_csv,
+    summarize_samples,
+)
 
 
 LINE = (
@@ -25,6 +31,7 @@ def test_summarize_samples():
     assert metrics["gpu.samples"] == 2
     assert metrics["gpu.utilization.avg"] == 98
     assert metrics["temperature.gpu.max_c"] == 55.5
+    assert metrics["temperature.gpu.p90_c"] == 55.5
 
 
 def test_temperature_curve_csv(tmp_path):
@@ -48,3 +55,15 @@ def test_live_sample_contains_utilization_temperatures_and_power():
     assert "GPU=97%" in text
     assert "gpu=51.5C" in text
     assert "VDD_IN=15752mW" in text
+
+
+def test_temperature_chart_shows_max_p90_and_limit():
+    samples = [
+        parse_tegrastats_line(LINE.replace("gpu@51.5C", f"gpu@{value}C"))
+        for value in (50, 52, 54, 60)
+    ]
+    chart = format_temperature_chart(samples, {"gpu": 85, "cpu": 90}, width=3)
+    assert "GPU" in chart
+    assert "MAX=60.0" in chart
+    assert "P90=60.0" in chart
+    assert "阈值=85.0" in chart

@@ -35,25 +35,57 @@ class CommandRunner:
         check: bool = False,
         env: dict[str, str] | None = None,
         cwd: Path | None = None,
+        terminate_process_group: bool = False,
     ) -> CommandResult:
         if not cmd or not all(isinstance(part, str) for part in cmd):
             raise ValueError("cmd must be a non-empty list of strings")
         started = time.monotonic()
         timed_out = False
         try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                check=False,
-                env=env,
-                cwd=cwd,
-            )
-            result = CommandResult(
-                proc.returncode, proc.stdout, proc.stderr,
-                time.monotonic() - started,
-            )
+            if terminate_process_group:
+                process = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=env,
+                    cwd=cwd,
+                    start_new_session=True,
+                )
+                try:
+                    stdout, stderr = process.communicate(timeout=timeout)
+                    result = CommandResult(
+                        process.returncode, stdout, stderr, time.monotonic() - started,
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    timed_out = True
+                    os.killpg(process.pid, signal.SIGTERM)
+                    try:
+                        stdout, stderr = process.communicate(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        os.killpg(process.pid, signal.SIGKILL)
+                        stdout, stderr = process.communicate()
+                    result = CommandResult(
+                        124,
+                        _as_text(exc.stdout) + _new_output(stdout, exc.stdout),
+                        _as_text(exc.stderr) + _new_output(stderr, exc.stderr),
+                        time.monotonic() - started,
+                        timed_out=True,
+                    )
+            else:
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                    check=False,
+                    env=env,
+                    cwd=cwd,
+                )
+                result = CommandResult(
+                    proc.returncode, proc.stdout, proc.stderr,
+                    time.monotonic() - started,
+                )
         except FileNotFoundError as exc:
             result = CommandResult(127, "", str(exc), time.monotonic() - started)
         except subprocess.TimeoutExpired as exc:
@@ -154,3 +186,9 @@ def _as_text(value: str | bytes | None) -> str:
     if value is None:
         return ""
     return value.decode(errors="replace") if isinstance(value, bytes) else value
+
+
+def _new_output(complete: str, partial: str | bytes | None) -> str:
+    """Return only data not already carried by TimeoutExpired."""
+    prefix = _as_text(partial)
+    return complete[len(prefix):] if complete.startswith(prefix) else complete

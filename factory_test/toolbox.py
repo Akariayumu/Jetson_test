@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import re
+import unicodedata
 from pathlib import Path
 from typing import Callable, Sequence
 
@@ -26,10 +27,7 @@ MENU = (
     ("3", "安装基础开发和诊断环境", "base"),
     ("4", "创建 YOLO Python 虚拟环境（自动识别 JetPack）", "yolo-python"),
     ("5", "创建 YOLO C++ / TensorRT 环境", "yolo-cpp"),
-    ("6", "运行 10 分钟 CPU/GPU 双烤并记录温度曲线", "basic-test"),
-    ("7", "运行 CPU / 内存 / GPU 压力测试", "stress-test"),
-    ("8", "运行网络联通性诊断", "network-test"),
-    ("9", "安装基础环境并创建全部 YOLO 环境", "setup-all"),
+    ("6", "运行 CPU/GPU 双烤并记录温度曲线（默认 10 分钟）", "basic-test"),
     ("0", "退出", "exit"),
 )
 
@@ -43,6 +41,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--python-index", choices=["official", "tuna", "aliyun"], default="official", help="Python 包索引")
     parser.add_argument("--dry-run", action="store_true", help="只显示将执行的命令")
     parser.add_argument("--yes", action="store_true", help="跳过普通确认（危险操作除外）")
+    parser.add_argument("--duration-minutes", type=int, help="压力测试时间（分钟，默认 10）")
+    parser.add_argument("--cuda-arch", default="87", help="YOLO C++ CUDA 架构，Orin 默认为 87")
     parser.add_argument("--internal-switch-mirror", choices=["official", "ustc", "tuna"], help=argparse.SUPPRESS)
     return parser.parse_args(argv)
 
@@ -64,7 +64,7 @@ class Toolbox:
         while True:
             self._print_menu()
             try:
-                choice = input("请选择 [0-9]: ").strip()
+                choice = input("请选择 [0-6]: ").strip()
             except (EOFError, KeyboardInterrupt):
                 print()
                 return 0
@@ -86,9 +86,6 @@ class Toolbox:
             "yolo-python": self.setup_yolo_python,
             "yolo-cpp": self.setup_yolo_cpp,
             "basic-test": self.basic_test,
-            "stress-test": self.stress_test,
-            "network-test": self.network_test,
-            "setup-all": self.setup_all,
         }
         return handlers[action]()
 
@@ -128,15 +125,37 @@ class Toolbox:
             return False
 
     def system_info(self) -> int:
-        commands = [
-            ["uname", "-a"],
-            ["bash", "-lc", "tr -d '\\0' </proc/device-tree/model 2>/dev/null || true"],
-            ["bash", "-lc", "cat /etc/nv_tegra_release 2>/dev/null || true"],
-            ["bash", "-lc", "dpkg-query -W nvidia-jetpack nvidia-l4t-core 2>/dev/null || true"],
-            ["bash", "-lc", "/usr/local/cuda/bin/nvcc --version 2>/dev/null || nvcc --version 2>/dev/null || true"],
-            ["bash", "-lc", "df -h /; free -h"],
+        if self.args.dry_run:
+            print("预演：读取设备树、JetPack/L4T、CUDA/TensorRT、功耗模式和系统资源。")
+            return 0
+        model = _read_text(Path("/proc/device-tree/model")).replace("\0", "") or "未检测到"
+        serial = _read_text(Path("/proc/device-tree/serial-number")).replace("\0", "") or "未提供"
+        release = _read_text(Path("/etc/nv_tegra_release"))
+        l4t_release = _first_match(release, r"#\s*(R\d+).*?REVISION:\s*([^,]+)", join=" ")
+        jetpack = _package_version("nvidia-jetpack")
+        l4t = _package_version("nvidia-l4t-core")
+        tensorrt = _package_version("tensorrt") or _package_version("libnvinfer10")
+        nvcc = self._find_nvcc()
+        nvcc_output = _capture([nvcc, "--version"]) if nvcc else ""
+        cuda = _first_match(nvcc_output, r"release\s+([0-9.]+)") or "未检测到"
+        nvcc_build = _first_match(nvcc_output, r"V([0-9.]+)") or "未检测到"
+        uname = _capture(["uname", "-srmo"]) or "未检测到"
+        power_lines = _capture(["nvpmodel", "-q"]).splitlines()
+        power_mode = next((line.removeprefix("NV Power Mode:").strip() for line in power_lines if "NV Power Mode:" in line), "未检测到")
+        disk = shutil.disk_usage("/")
+        sections = [
+            ("设备", [("型号", model), ("序列号", serial), ("内核", uname), ("CPU 核心", str(os.cpu_count() or "未知"))]),
+            ("NVIDIA 软件栈", [
+                ("JetPack", jetpack or "未安装"), ("L4T", l4t or l4t_release or "未检测到"),
+                ("CUDA", cuda), ("NVCC", nvcc_build), ("TensorRT", tensorrt or "未安装"),
+            ]),
+            ("运行状态", [
+                ("功耗模式", power_mode), ("内存", _memory_summary()),
+                ("根分区", f"{_human_bytes(disk.used)} / {_human_bytes(disk.total)}（{disk.used / disk.total:.0%}）"),
+            ]),
         ]
-        return max(self._run(command) for command in commands)
+        print(_format_info_panel("NVIDIA JETSON 系统信息", sections))
+        return 0
 
     def configure_mirror(self) -> int:
         mirror = self.args.mirror
@@ -155,6 +174,9 @@ class Toolbox:
     def install_base(self) -> int:
         if not self._confirm("安装 Jetson 基础开发、诊断和压测软件包？"):
             return 0
+        return self._install_base_packages()
+
+    def _install_base_packages(self) -> int:
         rc = self._run(["apt-get", "update"], sudo=True, timeout=600)
         if rc:
             return rc
@@ -240,22 +262,37 @@ class Toolbox:
 
     def setup_yolo_cpp(self) -> int:
         target = self.workspace / "yolo-cpp"
-        if not self.args.dry_run:
-            target.mkdir(parents=True, exist_ok=True)
-        required = [Path("/usr/include/opencv4"), Path("/usr/include/aarch64-linux-gnu/NvInfer.h")]
-        missing = [str(path) for path in required if not path.exists()]
-        trtexec = shutil.which("trtexec")
-        if not trtexec:
-            missing.append("trtexec")
+        missing = self._cpp_missing_dependencies()
         if missing and not self.args.dry_run:
             print("缺少 C++ 依赖: " + ", ".join(missing), file=sys.stderr)
-            print("请先运行基础环境安装，并确认 nvidia-jetpack/TensorRT 开发包已安装。", file=sys.stderr)
-            return 3
+            if not self._confirm("是否现在自动安装基础开发、OpenCV 和 JetPack/TensorRT 依赖？"):
+                print("未安装依赖，已停止创建 YOLO C++ 环境。", file=sys.stderr)
+                return 3
+            rc = self._install_base_packages()
+            if rc:
+                return rc
+            missing = self._cpp_missing_dependencies()
+            if missing:
+                print("安装后仍缺少 C++ 依赖: " + ", ".join(missing), file=sys.stderr)
+                print("请检查 JetPack/TensorRT 软件源和安装状态。", file=sys.stderr)
+                return 3
+        trtexec = self._find_trtexec()
+        if not self.args.dry_run:
+            target.mkdir(parents=True, exist_ok=True)
         template = self.project_root / "examples" / "yolo_cpp"
         if not self.args.dry_run:
             shutil.copytree(template, target, dirs_exist_ok=True)
         build = target / "build"
-        rc = self._run(["cmake", "-S", str(target), "-B", str(build), "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release"])
+        cuda_arch = str(self.args.cuda_arch).strip()
+        if not re.fullmatch(r"\d+(?:;\d+)*", cuda_arch):
+            print(f"无效 CUDA 架构: {cuda_arch!r}；示例: 87 或 87;89", file=sys.stderr)
+            return 2
+        nvcc = self._find_nvcc() or "nvcc"
+        rc = self._run([
+            "cmake", "--fresh", "-S", str(target), "-B", str(build), "-G", "Ninja",
+            "-DCMAKE_BUILD_TYPE=Release", f"-DCMAKE_CUDA_ARCHITECTURES={cuda_arch}",
+            f"-DCMAKE_CUDA_COMPILER:FILEPATH={nvcc}",
+        ])
         if rc:
             return rc
         rc = self._run(["cmake", "--build", str(build), "-j", str(max(1, os.cpu_count() or 1))])
@@ -266,6 +303,47 @@ class Toolbox:
         else:
             print(f"C++ CUDA/TensorRT 工作区已准备并验证: {target}")
         return self._verify_tensorrt_engine(target, trtexec or "trtexec")
+
+    @staticmethod
+    def _find_trtexec() -> str | None:
+        if found := shutil.which("trtexec"):
+            return found
+        for candidate in (
+            Path("/usr/src/tensorrt/bin/trtexec"),
+            Path("/usr/local/tensorrt/bin/trtexec"),
+            Path("/opt/nvidia/tensorrt/bin/trtexec"),
+        ):
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
+        return None
+
+    @staticmethod
+    def _find_nvcc() -> str | None:
+        if found := shutil.which("nvcc"):
+            return found
+        for candidate in (
+            Path("/usr/local/cuda/bin/nvcc"),
+            Path("/usr/local/cuda-13/bin/nvcc"),
+            Path("/usr/local/cuda-13.2/bin/nvcc"),
+            Path("/usr/bin/nvcc"),
+        ):
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
+        return None
+
+    @classmethod
+    def _cpp_missing_dependencies(cls) -> list[str]:
+        missing = [name for name in ("cmake", "ninja", "c++") if shutil.which(name) is None]
+        if cls._find_nvcc() is None:
+            missing.append("CUDA compiler (nvcc)")
+        required = {
+            "OpenCV headers (/usr/include/opencv4)": Path("/usr/include/opencv4"),
+            "TensorRT headers (NvInfer.h)": Path("/usr/include/aarch64-linux-gnu/NvInfer.h"),
+        }
+        missing.extend(label for label, path in required.items() if not path.exists())
+        if cls._find_trtexec() is None:
+            missing.append("trtexec")
+        return missing
 
     def _verify_tensorrt_engine(self, target: Path, trtexec: str) -> int:
         models = target / "models"
@@ -289,7 +367,7 @@ class Toolbox:
             print(f"检测到已有 TensorRT engine，执行一次推理验证: {engine}")
             if self._run(infer, timeout=300, cwd=target) == 0:
                 print(f"TensorRT engine 验证通过，耗时报告: {times}")
-                return 0
+                return self._run_cpp_inference(target, engine)
             print("已有 engine 与当前 TensorRT/GPU 不兼容，将从 ONNX 重新构建。")
 
         if not onnx.is_file():
@@ -316,6 +394,31 @@ class Toolbox:
             print("TensorRT engine 推理失败。", file=sys.stderr)
             return rc
         print(f"TensorRT 推理验证通过；终端已显示延迟，JSON 报告: {times}")
+        return self._run_cpp_inference(target, engine)
+
+    def _run_cpp_inference(self, target: Path, engine: Path) -> int:
+        image = target / "data" / "bus.jpg"
+        annotated = target / "demo_output" / "bus_yolov8n_cpp.jpg"
+        executable = target / "build" / "yolo_infer"
+        if not self.args.dry_run:
+            image.parent.mkdir(parents=True, exist_ok=True)
+            annotated.parent.mkdir(parents=True, exist_ok=True)
+        if not image.is_file():
+            print("下载 Ultralytics 官方 bus.jpg，用于 C++ 端到端图片推理。")
+            rc = self._run([
+                "curl", "-L", "--fail", "--retry", "3", "-o", str(image),
+                "https://ultralytics.com/images/bus.jpg",
+            ], timeout=300, cwd=target)
+            if rc:
+                return rc
+        print("运行 YOLOv8 C++/TensorRT：预处理、推理、NMS 和画框。")
+        rc = self._run([
+            str(executable), str(engine), str(image), str(annotated), "0.25", "0.45",
+        ], timeout=300, cwd=target)
+        if rc:
+            print("YOLOv8 C++ 图片推理失败。", file=sys.stderr)
+            return rc
+        print(f"C++ 检测结果图片: {annotated}")
         return 0
 
     def _copy_prebuilt_tensorrt(self, destination: Path) -> bool:
@@ -345,40 +448,50 @@ class Toolbox:
         if not self._confirm("双烤将锁定 CPU/GPU/EMC 频率并把风扇开到最大，确认散热与供电正常后继续？"):
             return 0
         config = self.project_root / "configs" / "dual_stress.yaml"
-        return self._factory_test("gpu_stress", config=config)
+        return self._factory_test("gpu_stress", config=config, duration_seconds=self._stress_duration_seconds())
 
-    def stress_test(self) -> int:
-        if not self._confirm("压力测试将提高功耗和温度，确认散热与供电正常后继续？"):
+    def _stress_duration_seconds(self) -> int:
+        minutes = self.args.duration_minutes
+        if minutes is None and sys.stdin.isatty() and not self.args.yes:
+            while True:
+                try:
+                    value = input("请输入压力测试时间（分钟）[10]: ").strip()
+                except (EOFError, KeyboardInterrupt):
+                    print()
+                    return 600
+                if not value:
+                    minutes = 10
+                    break
+                try:
+                    minutes = int(value)
+                except ValueError:
+                    print("请输入正整数分钟数。")
+                    continue
+                if minutes > 0:
+                    break
+                print("测试时间必须大于 0 分钟。")
+        minutes = 10 if minutes is None else minutes
+        if minutes <= 0:
+            print("测试时间必须大于 0 分钟。", file=sys.stderr)
             return 0
-        return self._factory_test("cpu,memory,gpu_stress")
+        return minutes * 60
 
-    def network_test(self) -> int:
-        commands = [
-            ["ip", "-br", "address"],
-            ["ip", "route"],
-            ["ping", "-c", "3", "-W", "2", "127.0.0.1"],
-            ["ping", "-c", "3", "-W", "2", "1.1.1.1"],
-            ["getent", "hosts", "github.com"],
-            ["curl", "-I", "--connect-timeout", "5", "https://github.com"],
-        ]
-        failed = 0
-        for command in commands:
-            failed += self._run(command, timeout=20) != 0
-        return 1 if failed else 0
-
-    def setup_all(self) -> int:
-        for handler in (self.install_base, self.setup_yolo_cpp):
-            rc = handler()
-            if rc:
-                return rc
-        return 0
-
-    def _factory_test(self, selected: str, config: Path | None = None) -> int:
+    def _factory_test(
+        self,
+        selected: str,
+        config: Path | None = None,
+        duration_seconds: int | None = None,
+    ) -> int:
         command = [
             sys.executable, "-m", "factory_test.main", "--config", str(config or Path(self.args.config)),
             "--only", selected,
         ]
-        return self._run(command, sudo=True, timeout=1800)
+        if duration_seconds is not None:
+            if duration_seconds <= 0:
+                return 2
+            command.extend(["--gpu-duration", str(duration_seconds)])
+        command_timeout = max(1800, (duration_seconds or 0) + 1200)
+        return self._run(command, sudo=True, timeout=command_timeout)
 
 
 MIRRORS = {
@@ -392,6 +505,84 @@ PYTHON_INDEXES = {
     "tuna": "https://pypi.tuna.tsinghua.edu.cn/simple",
     "aliyun": "https://mirrors.aliyun.com/pypi/simple",
 }
+
+
+def _capture(command: list[str]) -> str:
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=10)
+        return result.stdout.strip() if result.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def _read_text(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def _package_version(name: str) -> str:
+    return _capture(["dpkg-query", "-W", "-f=${Version}", name])
+
+
+def _first_match(text: str, pattern: str, join: str = "") -> str:
+    match = re.search(pattern, text, re.I | re.S)
+    return join.join(part.strip() for part in match.groups()) if match else ""
+
+
+def _memory_summary() -> str:
+    values: dict[str, int] = {}
+    for line in _read_text(Path("/proc/meminfo")).splitlines():
+        if match := re.match(r"(MemTotal|MemAvailable):\s+(\d+)\s+kB", line):
+            values[match.group(1)] = int(match.group(2)) * 1024
+    total, available = values.get("MemTotal", 0), values.get("MemAvailable", 0)
+    return f"{_human_bytes(total - available)} / {_human_bytes(total)}" if total else "未检测到"
+
+
+def _human_bytes(value: int) -> str:
+    amount = float(value)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if amount < 1024 or unit == "TiB":
+            return f"{amount:.1f} {unit}"
+        amount /= 1024
+    return f"{amount:.1f} TiB"
+
+
+def _display_width(text: str) -> int:
+    return sum(2 if unicodedata.east_asian_width(char) in {"W", "F"} else 1 for char in text)
+
+
+def _pad(text: str, width: int) -> str:
+    return text + " " * max(0, width - _display_width(text))
+
+
+def _split_visual(text: str, width: int) -> list[str]:
+    lines, current, current_width = [], "", 0
+    for char in text:
+        char_width = 2 if unicodedata.east_asian_width(char) in {"W", "F"} else 1
+        if current and current_width + char_width > width:
+            lines.append(current)
+            current, current_width = "", 0
+        current += char
+        current_width += char_width
+    lines.append(current)
+    return lines
+
+
+def _format_info_panel(title: str, sections: list[tuple[str, list[tuple[str, str]]]], width: int = 76) -> str:
+    inner = width - 2
+    lines = ["╭" + "─" * inner + "╮", "│" + _pad(f"  {title}", inner) + "│"]
+    for section, rows in sections:
+        lines.extend(["├" + "─" * inner + "┤", "│" + _pad(f"  ◆ {section}", inner) + "│"])
+        for label, value in rows:
+            prefix = "    " + _pad(label, 12) + "  "
+            continuation = " " * _display_width(prefix)
+            for index, part in enumerate(_split_visual(value, inner - _display_width(prefix))):
+                content = (prefix if index == 0 else continuation) + part
+                lines.append("│" + _pad(content, inner) + "│")
+    lines.append("╰" + "─" * inner + "╯")
+    return "\n".join(lines)
 
 
 def jetpack_major_from(version: str, release: str) -> int | None:

@@ -5,6 +5,7 @@ import csv
 import subprocess
 import sys
 import threading
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from statistics import mean
@@ -48,6 +49,7 @@ def summarize_samples(samples: list[dict[str, Any]]) -> dict[str, float | int]:
         values = [sample["temperatures"][name] for sample in samples if name in sample.get("temperatures", {})]
         metrics[f"temperature.{name}.max_c"] = round(max(values), 3)
         metrics[f"temperature.{name}.avg_c"] = round(mean(values), 3)
+        metrics[f"temperature.{name}.p90_c"] = round(_percentile(values, 90), 3)
     power_names = {name for sample in samples for name in sample.get("power_mw", {})}
     for name in sorted(power_names):
         values = [sample["power_mw"][name] for sample in samples if name in sample.get("power_mw", {})]
@@ -87,6 +89,47 @@ def format_live_sample(sample: dict[str, Any], elapsed_s: float) -> str:
     input_power = sample.get("power_mw", {}).get("vdd_in")
     power = f"{input_power}mW" if input_power is not None else "-"
     return f"[{elapsed_s:6.1f}s] CPU={cpu}% GPU={gpu}% TEMP[{temperatures}] VDD_IN={power}"
+
+
+def format_temperature_chart(
+    samples: list[dict[str, Any]], limits: dict[str, float], width: int = 48
+) -> str:
+    """Build a dependency-free terminal chart with max/P90/limit labels."""
+    blocks = "▁▂▃▄▅▆▇█"
+    lines = ["温度曲线 (°C)"]
+    for name in ("gpu", "cpu"):
+        values = [
+            float(sample["temperatures"][name])
+            for sample in samples
+            if name in sample.get("temperatures", {})
+        ]
+        if not values:
+            continue
+        points = _downsample(values, width)
+        low, high = min(values), max(values)
+        span = high - low
+        chart = "".join(
+            blocks[round((value - low) / span * (len(blocks) - 1))] if span else blocks[0]
+            for value in points
+        )
+        limit = limits.get(name)
+        limit_text = f"  阈值={limit:.1f}" if limit is not None else ""
+        lines.append(
+            f"  {name.upper():<3} {chart}  MAX={high:.1f}  P90={_percentile(values, 90):.1f}{limit_text}"
+        )
+    return "\n".join(lines) if len(lines) > 1 else ""
+
+
+def _percentile(values: list[float], percentile: float) -> float:
+    ordered = sorted(values)
+    index = max(0, min(len(ordered) - 1, math.ceil(percentile / 100 * len(ordered)) - 1))
+    return ordered[index]
+
+
+def _downsample(values: list[float], width: int) -> list[float]:
+    if width <= 0 or len(values) <= width:
+        return values
+    return [values[round(index * (len(values) - 1) / (width - 1))] for index in range(width)]
 
 
 def _series_metrics(metrics: dict[str, float | int], prefix: str, values: list[float]) -> None:

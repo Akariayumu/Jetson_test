@@ -54,6 +54,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--output", default="./artifacts", help="report root directory")
     parser.add_argument("--only", help="comma-separated tests to run")
     parser.add_argument("--skip", help="comma-separated tests to skip")
+    parser.add_argument("--gpu-duration", type=int, help="override GPU stress duration in seconds")
     parser.add_argument("--debug", action="store_true")
     parser.add_argument("--no-prepare-env", action="store_true", help="do not install missing runtime dependencies")
     parser.add_argument("--list-tests", action="store_true")
@@ -68,6 +69,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         config_path = resolve_config(args.config, args.board, Path(args.config_dir))
         config = load_config(config_path)
+        if args.gpu_duration is not None:
+            if args.gpu_duration <= 0:
+                raise ConfigError("--gpu-duration must be a positive number of seconds")
+            config.setdefault("tests", {}).setdefault("gpu_stress", {})["duration"] = args.gpu_duration
         board = args.board or str(config.get("board", {}).get("name", "unknown"))
         output_dir = _create_output_dir(Path(args.output), args.sn)
         _configure_logging(output_dir / "factory.log", args.debug)

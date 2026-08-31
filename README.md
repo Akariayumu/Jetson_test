@@ -24,8 +24,8 @@ jetson-toolbox --action info
 jetson-toolbox --action base --yes
 jetson-toolbox --action yolo-cpp --workspace ~/jetson-workspace
 jetson-toolbox --action yolo-python --python-index tuna
-jetson-toolbox --action network-test
-jetson-toolbox --action stress-test
+jetson-toolbox --action info
+jetson-toolbox --action basic-test
 jetson-toolbox --action base --dry-run
 ```
 
@@ -72,13 +72,26 @@ models/tensorrt/orin-sm87-jp7.2-trt10.16.2/manifest.json
 ```
 
 它面向 Orin `sm_87`、JetPack 7.2.1、CUDA 13.2 和 TensorRT 10.16.2。
+第 5 项会下载官方 `bus.jpg`，执行完整的 C++ OpenCV 预处理、TensorRT
+推理、YOLOv8 输出解析、分类别 NMS 和画框，并把检测图片保存到
+`~/jetson-workspace/yolo-cpp/demo_output/bus_yolov8n_cpp.jpg`。
+YOLO C++ 配置会显式使用 `CMAKE_CUDA_ARCHITECTURES=87`，并自动修复旧构建
+目录中遗留的空缓存；其他 GPU 可用 `--cuda-arch` 覆盖。工具还会从
+`/usr/local/cuda/bin/nvcc` 等 Jetson 常见位置查找 CUDA 编译器并把绝对路径
+传给 CMake，不要求用户额外修改 `PATH`。
+每次配置使用 CMake 的 `--fresh` 模式，只清理生成的 CMake 缓存，避免先前
+配置中断留下的 `COMPILER-NOTFOUND` 或空编译特性继续影响下一次构建。
 用户 `git clone` 后，工具会校验 SHA-256，再尝试反序列化并推理；匹配便直接
 使用，不匹配则用同目录 ONNX 在用户设备上重建，避免错误复用二进制 engine。
 
-菜单第 6 项会通过 `sudo` 同时运行 `stress-ng` 与 `gpu_burn` 600 秒。开始前
+菜单第 6 项会提示填写压测时间（单位为分钟，直接回车默认 10 分钟），并通过
+`sudo` 同时运行 `stress-ng` 与 `gpu_burn`。也可在非交互模式中使用
+`--duration-minutes 5` 指定时间。开始前
 用 `jetson_clocks --store` 保存当前状态，再以 `jetson_clocks --fan` 锁定
 CPU/GPU/EMC 最大频率并将风扇开到最大，结束或异常退出后执行 `--restore`。
 每秒 tegrastats 原始记录和 `temperature_curve.csv` 会与 JSON 报告一起保存
+；测试结束时终端还会显示 GPU/CPU 温度迷你曲线、MAX、P90 和配置阈值，
+JSON 中保存 `temperature.<zone>.max_c` 与 `temperature.<zone>.p90_c`。
 在本次 `artifacts/` 目录中；终端同时每秒打印 CPU/GPU 利用率、所有温区
 温度和 VDD_IN 输入功耗。
 
@@ -163,7 +176,12 @@ sudo install -m 0644 compare.fatbin /opt/jetson-gpu-burn/compare.fatbin
 sudo factory-test --config configs/C1902.yaml --only gpu_stress --sn TEST-001
 ```
 
+可用 `--gpu-duration 300` 临时把 GPU 压测改为 300 秒，而无需修改 YAML。
+
 默认持续 600 秒，每秒采集 GPU/CPU 利用率、RAM、各温区温度和 VDD
+指标。`strict_duration: true` 会在“设定时间 + `startup_grace`（默认 10 秒
+CUDA 初始化时间）”到达时终止整个 `gpu_burn` 进程组，避免 CUDA 清理阶段
+继续拖延测试；GPU 利用率从检测到实际负载后开始统计。
 功耗，汇总最小值、最大值及平均值写入 `result.json`，原始数据保存在
 `tegrastats_gpu_stress.log`。`configure_power` 会执行 `nvpmodel -m 2` 和
 `jetson_clocks --fan`，只应为对应 SOM 验证模式编号后启用。
