@@ -96,6 +96,8 @@ class EnvironmentPreparer:
                 executable = Path(str(module.get("executable", "/opt/jetson-gpu-burn/gpu_burn"))).expanduser()
                 if executable.is_file() and os.access(executable, os.X_OK) and self._gpu_burn_kernel(executable.parent):
                     commands.difference_update({"git", "make", "nvcc"})
+                if module.get("cpu_stress", False):
+                    commands.add("stress-ng")
             if name == "ethernet" and not any(item.get("server") for item in module.get("interfaces", [])):
                 commands.discard("iperf3")
             if name in {"usb", "nvme"}:

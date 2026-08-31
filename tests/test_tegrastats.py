@@ -1,4 +1,4 @@
-from factory_test.utils.tegrastats import parse_tegrastats_line, summarize_samples
+from factory_test.utils.tegrastats import format_live_sample, parse_tegrastats_line, save_samples_csv, summarize_samples
 
 
 LINE = (
@@ -26,3 +26,25 @@ def test_summarize_samples():
     assert metrics["gpu.utilization.avg"] == 98
     assert metrics["temperature.gpu.max_c"] == 55.5
 
+
+def test_temperature_curve_csv(tmp_path):
+    samples = [parse_tegrastats_line(LINE), parse_tegrastats_line(LINE.replace("gpu@51.5C", "gpu@55.5C"))]
+    path = tmp_path / "curve.csv"
+
+    save_samples_csv(samples, path, 1000)
+
+    content = path.read_text(encoding="utf-8")
+    assert "elapsed_s" in content
+    assert "temperature_gpu_c" in content
+    assert "0.0" in content
+    assert "1.0" in content
+
+
+def test_live_sample_contains_utilization_temperatures_and_power():
+    text = format_live_sample(parse_tegrastats_line(LINE), 12.0)
+
+    assert "12.0s" in text
+    assert "CPU=35%" in text
+    assert "GPU=97%" in text
+    assert "gpu=51.5C" in text
+    assert "VDD_IN=15752mW" in text

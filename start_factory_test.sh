@@ -10,4 +10,7 @@ if ! command -v python3 >/dev/null 2>&1; then
 fi
 
 cd "$SCRIPT_DIR"
+if [ "$#" -eq 0 ]; then
+    exec python3 -m factory_test.toolbox
+fi
 exec python3 -m factory_test.main "$@"

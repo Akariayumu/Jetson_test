@@ -1,0 +1,28 @@
+board:
+  name: auto
+
+environment:
+  enabled: true
+  auto_install: true
+  cuda_package: nvidia-jetpack
+  gpu_burn_repository: https://github.com/wilicc/gpu-burn.git
+  gpu_burn_revision: master
+  gpu_burn_source_dir: /opt/src/gpu-burn
+  gpu_burn_compute: 87
+
+tests:
+  gpu_stress:
+    enabled: true
+    executable: /opt/jetson-gpu-burn/gpu_burn
+    duration: 600
+    cpu_stress: true
+    cpu_workers: 0
+    sample_interval_ms: 1000
+    live_display: true
+    min_sample_ratio: 0.8
+    min_gpu_utilization_avg: 80
+    min_cpu_utilization_avg: 80
+    max_gpu_temperature_c: 85
+    max_cpu_temperature_c: 90
+    configure_power: true
+    restore_clocks: true

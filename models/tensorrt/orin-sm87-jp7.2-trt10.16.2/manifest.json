@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "model": "YOLOv8n",
+  "precision": "FP16",
+  "input": "images:1x3x640x640 FP32",
+  "source": "https://github.com/ultralytics/assets/releases/download/v8.4.0/yolov8n.onnx",
+  "build": {
+    "device": "NVIDIA Jetson Orin Nano Engineering Reference Developer Kit Super",
+    "compute_capability": "8.7",
+    "jetpack": "7.2.1-b49",
+    "l4t": "39.2.1",
+    "cuda": "13.2",
+    "tensorrt": "10.16.2.10",
+    "command": "trtexec --onnx=yolov8n.onnx --saveEngine=yolov8n_fp16.engine --fp16 --skipInference --profilingVerbosity=detailed"
+  },
+  "validation": {
+    "iterations": 1,
+    "latency_ms": 73.4866,
+    "gpu_compute_ms": 73.1697,
+    "status": "PASS"
+  },
+  "files": {
+    "yolov8n.onnx": {
+      "sha256": "b2bc52f40e8e1c532427d5bde3575a5d5b571b739fab2c6df443733ed1589cbd"
+    },
+    "yolov8n_fp16.engine": {
+      "sha256": "00e01ad549a46bf25159c1edc10528209f6f96c4615f936f9672c2b8b4fade5d"
+    }
+  }
+}

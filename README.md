@@ -2,6 +2,86 @@
 
 面向 NVIDIA Jetson 载板的配置驱动产测框架（当前为 V0.4）。
 
+## 数字菜单工具箱
+
+不带参数运行启动脚本会进入数字菜单：
+
+```bash
+./start_factory_test.sh
+```
+
+菜单提供 Jetson/JetPack/CUDA 信息、Ubuntu 换源（自动备份且不修改 NVIDIA
+源）、基础开发环境、YOLO C++/TensorRT 工作区、10 分钟 CPU/GPU 双烤、
+其他压力测试和网络诊断。Python YOLO 入口会自动识别 JetPack：JetPack 6
+暂不自动安装；JetPack 7 使用隔离环境和 `uv` 安装 CUDA 版 PyTorch、
+torchvision 与 Ultralytics，并在完成后执行真实 CUDA 运算验证。
+
+安装项目后也可以通过命令或非交互方式调用：
+
+```bash
+jetson-toolbox
+jetson-toolbox --action info
+jetson-toolbox --action base --yes
+jetson-toolbox --action yolo-cpp --workspace ~/jetson-workspace
+jetson-toolbox --action yolo-python --python-index tuna
+jetson-toolbox --action network-test
+jetson-toolbox --action stress-test
+jetson-toolbox --action base --dry-run
+```
+
+压力测试会再次确认；换源前会为每个修改的 Ubuntu 源文件建立带时间戳的
+备份。YOLO C++ 环境会验证 CUDA、TensorRT 和 OpenCV，并生成独立 CMake
+工作区，默认位置为 `~/jetson-workspace/yolo-cpp`。
+
+JetPack 7 的 Python 环境默认使用 PyPI，也可通过 `--python-index tuna` 或
+`--python-index aliyun` 切换镜像。CUDA 验证失败时操作会返回失败，不会把
+CPU 版 PyTorch 误报为可用环境。默认环境位于
+`~/jetson-workspace/yolo-python/.venv`。
+
+如果该虚拟环境已经存在，工具会先验证 `torch`、Ultralytics、CUDA 可用性
+及一次实际 CUDA 张量运算；验证通过便跳过重复安装。随后下载/复用官方
+`yolov8n.pt` 和 `bus.jpg`，执行一张图片的 GPU 推理。标注图片与包含模型
+加载、预处理、推理、后处理和总耗时的 JSON 位于：
+
+```text
+~/jetson-workspace/yolo-python/demo_output/bus_yolov8n.jpg
+~/jetson-workspace/yolo-python/demo_output/yolov8_benchmark.json
+```
+
+演示会先执行一次 CUDA 预热，再对第二次推理计时；同时检查模型参数确实位于
+`cuda:0`。若 PyTorch wheel 未包含设备的原生架构（例如 Orin 的 `sm_87`），
+结果会标记为 `PASS_WITH_COMPATIBILITY_WARNING`，而不是静默宣称完全兼容。
+
+YOLO C++ 环境也会执行模型级验证：优先加载已有
+`models/yolov8n_fp16.engine`；若不存在或与当前 TensorRT/GPU 不兼容，则
+下载官方 `yolov8n.onnx`，通过 `trtexec --fp16` 重新构建 engine，然后以
+随机输入执行恰好一次 GPU 推理。`trtexec` 会在终端显示延迟，结构化时序及
+层信息分别保存到：
+
+```text
+~/jetson-workspace/yolo-cpp/demo_output/tensorrt_times.json
+~/jetson-workspace/yolo-cpp/demo_output/tensorrt_layers.json
+```
+
+仓库同时包含一套已经验证的预构建模型：
+
+```text
+models/tensorrt/orin-sm87-jp7.2-trt10.16.2/yolov8n.onnx
+models/tensorrt/orin-sm87-jp7.2-trt10.16.2/yolov8n_fp16.engine
+models/tensorrt/orin-sm87-jp7.2-trt10.16.2/manifest.json
+```
+
+它面向 Orin `sm_87`、JetPack 7.2.1、CUDA 13.2 和 TensorRT 10.16.2。
+用户 `git clone` 后，工具会校验 SHA-256，再尝试反序列化并推理；匹配便直接
+使用，不匹配则用同目录 ONNX 在用户设备上重建，避免错误复用二进制 engine。
+
+菜单第 6 项会通过 `sudo` 同时运行 `stress-ng` 与 `gpu_burn` 600 秒。开始前
+用 `jetson_clocks --store` 保存当前状态，再以 `jetson_clocks --fan` 锁定
+CPU/GPU/EMC 最大频率并将风扇开到最大，结束或异常退出后执行 `--restore`。
+每秒 tegrastats 原始记录和 `temperature_curve.csv` 会与 JSON 报告一起保存
+在本次 `artifacts/` 目录中；终端同时每秒打印 CPU/GPU 利用率、所有温区
+温度和 VDD_IN 输入功耗。
+
 ## 快速开始
 
 ```bash

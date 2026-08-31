@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import time
+from contextlib import nullcontext
 
 from .context import TestContext
 from .result import Status, TestResult
@@ -23,7 +24,8 @@ class FactoryTestRunner:
             if blocked:
                 result = TestResult(test.name, Status.SKIP, message=f"dependency failed: {', '.join(blocked)}")
             else:
-                with TestPulse(test.name, index, total):
+                pulse = nullcontext() if test.live_output else TestPulse(test.name, index, total)
+                with pulse:
                     result = self._run_one(test)
             self.ctx.results.append(result)
             status_by_name[test.name] = result.status

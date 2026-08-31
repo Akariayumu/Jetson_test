@@ -96,3 +96,11 @@ def test_current_gpu_burn_makefile_uses_compute_parameter_without_patch(tmp_path
 
     assert patched is False
     assert makefile.read_text(encoding="utf-8") == original
+
+
+def test_dual_stress_requires_stress_ng():
+    config = {"tests": {"gpu_stress": {"cpu_stress": True}}}
+    required = EnvironmentPreparer(config, DummyCommands()).required_commands(["gpu_stress"])
+
+    assert "stress-ng" in required
+    assert "tegrastats" in required

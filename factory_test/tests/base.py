@@ -14,6 +14,7 @@ class BaseTest:
     def __init__(self, config: dict[str, Any], commands: CommandRunner):
         self.config = config
         self.commands = commands
+        self.live_output = bool(config.get("live_display", False))
 
     def prepare(self, ctx: TestContext) -> None:
         pass
@@ -23,4 +24,3 @@ class BaseTest:
 
     def cleanup(self, ctx: TestContext) -> None:
         pass
-
