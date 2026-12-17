@@ -104,3 +104,43 @@ def test_dual_stress_requires_stress_ng():
 
     assert "stress-ng" in required
     assert "tegrastats" in required
+
+
+def test_cuda13_nvcc_location_is_detected_and_added_to_build_env(monkeypatch):
+    monkeypatch.setattr("factory_test.core.environment.shutil.which", lambda command: None)
+    monkeypatch.setattr(
+        "factory_test.core.environment.Path.is_file",
+        lambda path: str(path) == "/usr/local/cuda-13.2/bin/nvcc",
+    )
+    monkeypatch.setenv("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+    monkeypatch.delenv("CUDAPATH", raising=False)
+
+    assert EnvironmentPreparer._command_available("nvcc") is True
+    env = EnvironmentPreparer._cuda_build_env()
+    assert env["PATH"].startswith("/usr/local/cuda-13.2/bin:")
+    assert env["CUDAPATH"] == "/usr/local/cuda-13.2"
+
+
+def test_gpu_gemm_backend_skips_git_make_and_adapts_dla_by_hardware(monkeypatch, tmp_path):
+    config = {
+        "tests": {
+            "gpu_stress": {
+                "backend": "gpu_gemm",
+                "executable": str(tmp_path / "missing_gemm"),
+                "cpu_stress": True,
+                "dla_stress": "auto",
+            }
+        }
+    }
+    monkeypatch.setattr("factory_test.core.environment.detect_dla_cores", lambda: 2)
+    req_nx = EnvironmentPreparer(config, DummyCommands()).required_commands(["gpu_stress"])
+    assert "git" not in req_nx
+    assert "make" not in req_nx
+    assert "nvcc" in req_nx
+    assert "trtexec" in req_nx
+    assert "stress-ng" in req_nx
+
+    monkeypatch.setattr("factory_test.core.environment.detect_dla_cores", lambda: 0)
+    req_nano = EnvironmentPreparer(config, DummyCommands()).required_commands(["gpu_stress"])
+    assert "trtexec" not in req_nano
+    assert "nvcc" in req_nano

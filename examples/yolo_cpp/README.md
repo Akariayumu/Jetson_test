@@ -10,4 +10,4 @@ box drawing, output-image saving and JSON reporting.
 ```
 
 Optional arguments set confidence and NMS thresholds (defaults: 0.25 and 0.45).
-The runner validates static NCHW FP32 input and standard YOLOv8 output layout.
+The runner validates static NCHW FP32/FP16 input and standard YOLOv8 output layout.

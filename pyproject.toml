@@ -16,9 +16,11 @@ dev = ["pytest>=7.0"]
 [project.scripts]
 factory-test = "factory_test.main:main"
 jetson-toolbox = "factory_test.toolbox:main"
+jetson-web-jtop = "factory_test.web_jtop.server:main"
 
 [tool.setuptools.packages.find]
 include = ["factory_test*"]
 
 [tool.pytest.ini_options]
+pythonpath = ["."]
 testpaths = ["tests"]

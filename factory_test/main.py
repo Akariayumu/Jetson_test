@@ -55,6 +55,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--only", help="comma-separated tests to run")
     parser.add_argument("--skip", help="comma-separated tests to skip")
     parser.add_argument("--gpu-duration", type=int, help="override GPU stress duration in seconds")
+    parser.add_argument("--cooldown-seconds", type=int, help="override post-stress cooldown observation seconds")
+    parser.add_argument("--unlock-peak-current", action="store_true", help="optionally unlock INA3221 peak current limits (auto-restored on exit)")
+    parser.add_argument("--no-dla", action="store_true", help="disable DLA stress even on Orin NX/AGX")
     parser.add_argument("--debug", action="store_true")
     parser.add_argument("--no-prepare-env", action="store_true", help="do not install missing runtime dependencies")
     parser.add_argument("--list-tests", action="store_true")
@@ -73,6 +76,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.gpu_duration <= 0:
                 raise ConfigError("--gpu-duration must be a positive number of seconds")
             config.setdefault("tests", {}).setdefault("gpu_stress", {})["duration"] = args.gpu_duration
+        if args.cooldown_seconds is not None:
+            if args.cooldown_seconds < 0:
+                raise ConfigError("--cooldown-seconds must be >= 0")
+            config.setdefault("tests", {}).setdefault("gpu_stress", {})["cooldown_seconds"] = args.cooldown_seconds
+        if args.unlock_peak_current:
+            gpu_cfg = config.setdefault("tests", {}).setdefault("gpu_stress", {})
+            gpu_cfg["unlock_peak_current"] = True
+            gpu_cfg["emergency_stop_temp_c"] = min(float(gpu_cfg.get("emergency_stop_temp_c", 88.0)), 88.0)
+        if args.no_dla:
+            config.setdefault("tests", {}).setdefault("gpu_stress", {})["dla_stress"] = "false"
         board = args.board or str(config.get("board", {}).get("name", "unknown"))
         serial_number = _resolve_serial_number(args.sn)
         output_dir = _create_output_dir(Path(args.output), serial_number)

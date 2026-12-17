@@ -19,7 +19,8 @@ cd Jetson_test
 3. 安装基础开发和诊断环境
 4. 创建 YOLO Python 虚拟环境（自动识别 JetPack）
 5. 创建 YOLO C++ / TensorRT 环境
-6. 运行 CPU/GPU 双烤并记录温度曲线（默认 10 分钟）
+6. 运行满载烤机并记录温度曲线（NX自动含双DLA，可选解锁峰值电流）
+7. 局域网 Web Jtop（可选安装：监控 / 控制 / Web 终端，默认端口 1234）
 0. 退出
 ```
 
@@ -35,6 +36,8 @@ python3 -m factory_test.toolbox --action base --yes
 python3 -m factory_test.toolbox --action yolo-python --python-index tuna
 python3 -m factory_test.toolbox --action yolo-cpp --workspace ~/jetson-workspace
 python3 -m factory_test.toolbox --action basic-test --duration-minutes 5 --yes
+# 可选组件：安装并启用局域网 Web Jtop（含硬件控制 + ttyd 终端，端口 1234）
+python3 -m factory_test.toolbox --action web-jtop --web-control --web-terminal --install-web-service --yes
 ```
 
 ## 系统信息
@@ -100,28 +103,28 @@ CMake 配置会：
 - 从 `/usr/local/cuda/bin/nvcc` 等位置自动查找 NVCC，不要求修改 `PATH`。
 - 使用 `cmake --fresh` 清理生成缓存，避免旧的 `COMPILER-NOTFOUND` 影响构建。
 
-## CPU/GPU 双烤
+## 满载烤机（CPU + GPU + NX 双 DLA，可选解锁峰值电流）
 
-菜单第 6 项允许手动输入分钟数，直接回车默认 10 分钟：
+菜单第 6 项自动识别硬件平台并允许自定义分钟数（默认 10 分钟）：
+
+- **Orin NX / AGX Orin**（检测到 `/dev/nvhost-ctrl-nvdla0/1`）：自动执行 **CPU + GPU + 双 DLA** 三引擎满载烤机。
+- **Orin Nano**（无 DLA）：自动跳过 DLA，执行 **CPU + GPU** 双烤。
+- **可选解锁峰值电流**（默认关闭）：交互确认或传 `--unlock-peak-current` 可临时放开 `ina3221` 峰值电流（默认 `curr1_max=2120 mA / curr1_crit=2520 mA`）以测试极限功耗（如 Orin NX Super ~40W），收紧温控急停至 `88°C`，无论正常结束还是 `Ctrl+C` 中断均强制恢复出厂限流值。
 
 ```bash
-python3 -m factory_test.toolbox \
-  --action basic-test \
-  --duration-minutes 10 \
-  --yes
+# 标准满载烤机（NX 自动含双 DLA，Nano 自动 CPU+GPU）
+python3 -m factory_test.toolbox --action basic-test --duration-minutes 10 --yes
+
+# 可选解锁峰值电流测极限功耗（结束自动恢复出厂电流限制）
+python3 -m factory_test.toolbox --action basic-test --duration-minutes 5 --unlock-peak-current --yes
 ```
 
-测试同时运行 `stress-ng` 与 `gpu_burn`，并每秒采集：
+负载与采集说明：
 
-- CPU/GPU 利用率
-- RAM 使用量
-- CPU、GPU、SoC、TJ 等温区
-- VDD 输入和各电源轨功耗
-- GPU GFLOP/s 与计算错误
-
-`strict_duration: true` 会为 CUDA 初始化预留 `startup_grace`（默认 10 秒），
-到达“设置时间 + 初始化时间”后终止整个 gpu_burn 进程组，避免 CUDA 清理
-阶段长期拖延。利用率只按有效压测窗口判定，温度和功耗峰值仍覆盖完整过程。
+- **GPU**：内置 cuBLAS FP16 Tensor Core `4096×4096` GEMM（`examples/gpu_gemm_burn/gpu_gemm_burn.cu`，本地 `nvcc` 编译缓存，零 GitHub 外网依赖，输出实时 TFLOPS 与数值校验）。
+- **CPU**：`stress-ng --cpu-method matrixprod` 绑核 `CPU 1..(N-1)`，保留 `CPU 0` 给 GPU/DLA 调度线程。
+- **双 DLA**（仅 NX / AGX）：内置纯 Python 生成的 100% NVDLA 原生 FP16 Conv/ReLU ONNX，兼容 TensorRT 8 / 10 / 11，并发输出双 DLA FPS。
+- **安全与观测**：1 Hz 采样 CPU/GPU 负载、9 温区、`ina3221` 功耗轨、`OC1–OC3` 过流事件增量；自带 `TJ ≥ 92°C`（解锁峰值电流时 `88°C`）连续 2 秒自动急停看门狗，以及停载后 **15 秒降温回落观察**。
 
 测试结束时终端直接显示温度迷你曲线：
 
@@ -146,6 +149,26 @@ raw/stress_cpu.txt
 未提供 `--sn` 时，产测程序会自动读取 `/proc/device-tree/serial-number`，并
 将其用于报告内容和 artifacts 目录名；只有设备树也没有序列号时才回退为
 `UNKNOWN`。命令行 `--sn` 始终优先于自动读取值。
+
+## 可选安装项：局域网 Web Jtop
+
+菜单第 7 项提供可选安装的轻量局域网监控面板（不随基础环境强制安装，默认端口 `1234`），适合在 JetPack 5 / 6 / 7.2（含 L4T R39）上替代官方 `jtop`：
+
+- **实时监控**：8 核 CPU 负载/频率、GPU/EMC 频率、RAM/磁盘/网卡速率、全温区、`ina3221` 各轨功耗、风扇 PWM/RPM、`OC1–OC3` 过流事件增量、实时趋势曲线与 CSV 导出。
+- **硬件控制**（`--web-control` / `--allow-control`，需 root）：网页内切换 `nvpmodel` 功耗模式、开关 `jetson_clocks` 锁频、风扇静音/自动/满速与 PWM 滑块调节（支持可选 `--token` 鉴权）。
+- **单端口内嵌 Web 终端**（`--web-terminal` / `--with-terminal`）：按需安装 `ttyd`，仅监听 `127.0.0.1` 并通过 `1234` 端口 `/terminal/` 透明代理，支持系统账号密码登录与分屏/全屏终端。
+- **开机自启与双烤联动**：支持一键安装/卸载 `jetson-web-jtop.service`；安装运行后执行菜单第 6 项双烤压测会自动在网页顶部显示实时进度与温度阈值横幅（未安装时 `web_jtop: auto` 不会静默开启端口）。
+
+```bash
+# 仅本次启动只读监控（无需 root 与 ttyd）
+python3 -m factory_test.web_jtop --port 1234
+
+# 一键安装开机自启（含监控 + 硬件控制 + ttyd 终端）
+sudo python3 -m factory_test.web_jtop --install-service --port 1234 --allow-control --with-terminal
+
+# 卸载自启服务
+sudo python3 -m factory_test.web_jtop --uninstall-service
+```
 
 ## 直接运行产测框架
 

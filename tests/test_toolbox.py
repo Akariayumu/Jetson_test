@@ -1,6 +1,14 @@
 from pathlib import Path
 
-from factory_test.toolbox import Toolbox, _format_info_panel, _format_preflight, jetpack_major_from, parse_args
+from factory_test.toolbox import (
+    BASE_PACKAGES,
+    Toolbox,
+    _detect_tensorrt_version,
+    _format_info_panel,
+    _format_preflight,
+    jetpack_major_from,
+    parse_args,
+)
 
 
 def test_toolbox_action_parsing():
@@ -43,12 +51,16 @@ def test_basic_stress_duration_defaults_to_ten_minutes(monkeypatch):
 def test_basic_stress_duration_can_be_overridden(monkeypatch):
     app = Toolbox(parse_args([
         "--action", "basic-test", "--yes", "--dry-run", "--duration-minutes", "3",
+        "--unlock-peak-current", "--no-dla",
     ]))
     commands = []
     monkeypatch.setattr(app, "_run", lambda command, **kwargs: commands.append(command) or 0)
 
     assert app.basic_test() == 0
-    assert commands[0][-2:] == ["--gpu-duration", "180"]
+    assert "--gpu-duration" in commands[0]
+    assert "180" in commands[0]
+    assert "--unlock-peak-current" in commands[0]
+    assert "--no-dla" in commands[0]
 
 
 def test_python_yolo_is_safe_placeholder_on_jetpack_6(tmp_path, capsys, monkeypatch):
@@ -62,9 +74,63 @@ def test_python_yolo_is_safe_placeholder_on_jetpack_6(tmp_path, capsys, monkeypa
 
 def test_jetpack_version_detection():
     assert jetpack_major_from("7.0+b42", "") == 7
+    assert jetpack_major_from("7.2.2-b56", "") == 7
+    assert jetpack_major_from("", "# R39 (release), REVISION: 2.1") == 7
     assert jetpack_major_from("", "# R38 (release), REVISION: 2.0") == 7
     assert jetpack_major_from("", "# R36 (release), REVISION: 4.4") == 6
     assert jetpack_major_from("", "unknown") is None
+
+
+def test_detect_tensorrt_version_supports_libnvinfer11(monkeypatch):
+    versions = {"libnvinfer11": "11.4.1.31-1+cuda13.4"}
+    monkeypatch.setattr("factory_test.toolbox._package_version", lambda name: versions.get(name, ""))
+    assert _detect_tensorrt_version() == "11.4.1.31-1+cuda13.4"
+
+
+def test_trtexec_fp16_flag_detection(monkeypatch):
+    monkeypatch.setattr("factory_test.toolbox._capture", lambda cmd: "  --fp16   Enable fp16 precision")
+    assert Toolbox._trtexec_supports_fp16("/usr/bin/trtexec") is True
+
+    monkeypatch.setattr(
+        "factory_test.toolbox._capture",
+        lambda cmd: "  --stronglyTyped   [Deprecated] Strongly typed network is now enabled by default.",
+    )
+    assert Toolbox._trtexec_supports_fp16("/usr/bin/trtexec") is False
+
+
+def test_verify_tensorrt_engine_omits_fp16_on_tensorrt_11(tmp_path, monkeypatch):
+    app = Toolbox(parse_args(["--action", "yolo-cpp", "--workspace", str(tmp_path), "--yes"]))
+    target = tmp_path / "yolo-cpp"
+    models = target / "models"
+    models.mkdir(parents=True)
+    (models / "yolov8n.onnx").write_bytes(b"fake-onnx")
+    commands = []
+    monkeypatch.setattr(app, "_copy_prebuilt_tensorrt", lambda dest: False)
+    monkeypatch.setattr(app, "_trtexec_supports_fp16", staticmethod(lambda trtexec: False))
+    monkeypatch.setattr(app, "_run", lambda command, **kwargs: commands.append(command) or 0)
+    monkeypatch.setattr(app, "_run_cpp_inference", lambda target_dir, engine_path: 0)
+
+    assert app._verify_tensorrt_engine(target, "/usr/bin/trtexec") == 0
+    build_cmd = commands[0]
+    assert build_cmd[0] == "/usr/bin/trtexec"
+    assert "--fp16" not in build_cmd
+    assert any(arg.startswith("--saveEngine=") for arg in build_cmd)
+
+
+def test_verify_tensorrt_engine_keeps_fp16_on_tensorrt_10(tmp_path, monkeypatch):
+    app = Toolbox(parse_args(["--action", "yolo-cpp", "--workspace", str(tmp_path), "--yes"]))
+    target = tmp_path / "yolo-cpp"
+    models = target / "models"
+    models.mkdir(parents=True)
+    (models / "yolov8n.onnx").write_bytes(b"fake-onnx")
+    commands = []
+    monkeypatch.setattr(app, "_copy_prebuilt_tensorrt", lambda dest: False)
+    monkeypatch.setattr(app, "_trtexec_supports_fp16", staticmethod(lambda trtexec: True))
+    monkeypatch.setattr(app, "_run", lambda command, **kwargs: commands.append(command) or 0)
+    monkeypatch.setattr(app, "_run_cpp_inference", lambda target_dir, engine_path: 0)
+
+    assert app._verify_tensorrt_engine(target, "/usr/bin/trtexec") == 0
+    assert "--fp16" in commands[0]
 
 
 def test_jetpack_7_python_yolo_uses_uv_and_selected_index(tmp_path, monkeypatch, capsys):
@@ -141,3 +207,22 @@ def test_cuda_arch_can_be_overridden(tmp_path, capsys):
 def test_noninteractive_without_action_is_rejected(monkeypatch):
     monkeypatch.setattr("factory_test.toolbox.sys.stdin.isatty", lambda: False)
     assert Toolbox(parse_args([])).run() == 2
+
+
+def test_web_jtop_action_defaults_to_port_1234(capsys):
+    assert "ttyd" not in BASE_PACKAGES
+    args = parse_args(["--action", "web-jtop", "--dry-run", "--yes"])
+    assert args.web_host == "0.0.0.0"
+    assert args.web_port == 1234
+    assert Toolbox(args).run() == 0
+    out = capsys.readouterr().out
+    assert "--port 1234" in out
+
+    args_ctrl = parse_args([
+        "--action", "web-jtop", "--web-control", "--web-terminal", "--install-web-service", "--dry-run", "--yes",
+    ])
+    assert Toolbox(args_ctrl).run() == 0
+    out_ctrl = capsys.readouterr().out
+    assert "--allow-control" in out_ctrl
+    assert "--with-terminal" in out_ctrl
+    assert "--install-service" in out_ctrl

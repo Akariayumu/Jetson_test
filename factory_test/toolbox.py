@@ -27,7 +27,8 @@ MENU = (
     ("3", "安装基础开发和诊断环境", "base"),
     ("4", "创建 YOLO Python 虚拟环境（自动识别 JetPack）", "yolo-python"),
     ("5", "创建 YOLO C++ / TensorRT 环境", "yolo-cpp"),
-    ("6", "运行 CPU/GPU 双烤并记录温度曲线（默认 10 分钟）", "basic-test"),
+    ("6", "运行满载烤机并记录温度曲线（NX自动含双DLA，可选解锁峰值电流）", "basic-test"),
+    ("7", "局域网 Web Jtop（可选安装：监控 / 控制 / Web 终端，默认端口 1234）", "web-jtop"),
     ("0", "退出", "exit"),
 )
 
@@ -42,7 +43,18 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--dry-run", action="store_true", help="只显示将执行的命令")
     parser.add_argument("--yes", action="store_true", help="跳过普通确认（危险操作除外）")
     parser.add_argument("--duration-minutes", type=int, help="压力测试时间（分钟，默认 10）")
+    parser.add_argument("--unlock-peak-current", action="store_true", help="满载烤机时可选解锁峰值电流测最大功耗（结束自动恢复）")
+    parser.add_argument("--no-dla", action="store_true", help="跳过 DLA 压测（默认 Orin NX/AGX 自动开启、Orin Nano 自动跳过）")
     parser.add_argument("--cuda-arch", default="87", help="YOLO C++ CUDA 架构，Orin 默认为 87")
+    parser.add_argument("--web-host", default="0.0.0.0", help="Web Jtop 监听地址（默认 0.0.0.0）")
+    parser.add_argument("--web-port", type=int, default=1234, help="Web Jtop 监听端口（默认 1234）")
+    parser.add_argument("--web-interval", type=float, default=1.0, help="Web Jtop 采样周期秒数（默认 1.0）")
+    parser.add_argument("--web-control", action="store_true", help="Web Jtop 启用功耗/风扇/锁频控制（需 sudo）")
+    parser.add_argument("--web-terminal", action="store_true", help="Web Jtop 启用内嵌 ttyd Web 终端")
+    parser.add_argument("--web-terminal-auth", help="Web 终端 Basic Auth 凭据（user:pass）")
+    parser.add_argument("--web-token", help="Web Jtop 控制接口可选访问令牌")
+    parser.add_argument("--install-web-service", action="store_true", help="安装并启动 Web Jtop systemd 开机自启")
+    parser.add_argument("--uninstall-web-service", action="store_true", help="卸载 Web Jtop systemd 开机自启")
     parser.add_argument("--internal-switch-mirror", choices=["official", "ustc", "tuna"], help=argparse.SUPPRESS)
     return parser.parse_args(argv)
 
@@ -65,7 +77,7 @@ class Toolbox:
         while True:
             self._print_menu()
             try:
-                choice = input("请选择 [0-6]: ").strip()
+                choice = input("请选择 [0-7]: ").strip()
             except (EOFError, KeyboardInterrupt):
                 print()
                 return 0
@@ -87,6 +99,7 @@ class Toolbox:
             "yolo-python": self.setup_yolo_python,
             "yolo-cpp": self.setup_yolo_cpp,
             "basic-test": self.basic_test,
+            "web-jtop": self.run_web_jtop,
         }
         return handlers[action]()
 
@@ -149,8 +162,10 @@ class Toolbox:
         checks.append(("TensorRT", "PASS" if tensorrt_ok else "WARN", "运行时和开发文件可用" if tensorrt_ok else "trtexec 或 NvInfer.h 缺失"))
         power_missing = [name for name in ("nvpmodel", "jetson_clocks", "tegrastats") if shutil.which(name) is None]
         checks.append(("功耗/监控", "PASS" if not power_missing else "WARN", "工具齐全" if not power_missing else "缺少 " + ", ".join(power_missing)))
-        burn = Path("/opt/jetson-gpu-burn/gpu_burn")
-        stress_missing = [name for name, available in (("gpu_burn", burn.is_file()), ("stress-ng", shutil.which("stress-ng") is not None)) if not available]
+        gemm_burn = Path("/opt/jetson-factory-stress/gpu_gemm_burn")
+        legacy_burn = Path("/opt/jetson-gpu-burn/gpu_burn")
+        gpu_ready = gemm_burn.is_file() or legacy_burn.is_file() or (self._find_nvcc() is not None)
+        stress_missing = [name for name, available in (("GPU烤机/NVCC", gpu_ready), ("stress-ng", shutil.which("stress-ng") is not None)) if not available]
         checks.append(("压力测试", "PASS" if not stress_missing else "WARN", "工具齐全" if not stress_missing else "缺少 " + ", ".join(stress_missing)))
         print("\n" + _format_preflight(checks))
 
@@ -164,7 +179,7 @@ class Toolbox:
         l4t_release = _first_match(release, r"#\s*(R\d+).*?REVISION:\s*([^,]+)", join=" ")
         jetpack = _package_version("nvidia-jetpack")
         l4t = _package_version("nvidia-l4t-core")
-        tensorrt = _package_version("tensorrt") or _package_version("libnvinfer10")
+        tensorrt = _detect_tensorrt_version()
         nvcc = self._find_nvcc()
         nvcc_output = _capture([nvcc, "--version"]) if nvcc else ""
         cuda = _first_match(nvcc_output, r"release\s+([0-9.]+)") or "未检测到"
@@ -359,7 +374,20 @@ class Toolbox:
         ):
             if candidate.is_file() and os.access(candidate, os.X_OK):
                 return str(candidate)
+        try:
+            for candidate in sorted(Path("/usr/local").glob("cuda-*/bin/nvcc"), reverse=True):
+                if candidate.is_file() and os.access(candidate, os.X_OK):
+                    return str(candidate)
+        except OSError:
+            pass
         return None
+
+    @staticmethod
+    def _trtexec_supports_fp16(trtexec: str) -> bool:
+        help_text = _capture([trtexec, "--help"])
+        if not help_text:
+            return True
+        return bool(re.search(r"(?:^|\s)--fp16(?:\s|$|=)", help_text))
 
     @classmethod
     def _cpp_missing_dependencies(cls) -> list[str]:
@@ -409,9 +437,14 @@ class Toolbox:
             if rc:
                 return rc
 
-        print(f"将 ONNX 转换为 FP16 TensorRT engine: {engine}")
+        supports_fp16 = self._trtexec_supports_fp16(trtexec)
+        if supports_fp16:
+            print(f"将 ONNX 转换为 FP16 TensorRT engine: {engine}")
+        else:
+            print(f"检测到 TensorRT 11+（已移除 --fp16，默认 Strongly Typed），将 ONNX 转换为 TensorRT engine: {engine}")
         build = [
-            trtexec, f"--onnx={onnx}", f"--saveEngine={engine}", "--fp16",
+            trtexec, f"--onnx={onnx}", f"--saveEngine={engine}",
+            *(["--fp16"] if supports_fp16 else []),
             "--skipInference", "--profilingVerbosity=detailed",
         ]
         rc = self._run(build, timeout=1800, cwd=target)
@@ -475,10 +508,112 @@ class Toolbox:
             return False
 
     def basic_test(self) -> int:
-        if not self._confirm("双烤将锁定 CPU/GPU/EMC 频率并把风扇开到最大，确认散热与供电正常后继续？"):
+        from factory_test.utils.dla_model import detect_dla_cores
+
+        dla_cores = 0 if self.args.no_dla else detect_dla_cores()
+        mode_desc = f"CPU + GPU + {dla_cores}×DLA 满载烤机" if dla_cores > 0 else "CPU + GPU 双烤（无 DLA / Orin Nano 模式）"
+        print(f"本次检测到硬件负载模式：{mode_desc}")
+        if not self._confirm("烤机将锁定 CPU/GPU/EMC 频率并把风扇开到最大，确认散热与供电正常后继续？"):
             return 0
+        duration_seconds = self._stress_duration_seconds()
+        if duration_seconds <= 0:
+            return 2
+        unlock_peak = bool(self.args.unlock_peak_current)
+        if not unlock_peak and sys.stdin.isatty() and not self.args.yes:
+            unlock_peak = self._confirm(
+                "是否可选解锁峰值电流以测试最大功耗（如 Orin NX Super ~40W；需 ≥60W 供电，结束自动恢复出厂限流）？"
+            )
         config = self.project_root / "configs" / "dual_stress.yaml"
-        return self._factory_test("gpu_stress", config=config, duration_seconds=self._stress_duration_seconds())
+        extra_args: list[str] = []
+        if unlock_peak:
+            extra_args.append("--unlock-peak-current")
+        if self.args.no_dla:
+            extra_args.append("--no-dla")
+        return self._factory_test("gpu_stress", config=config, duration_seconds=duration_seconds, extra_args=extra_args)
+
+    def run_web_jtop(self) -> int:
+        from factory_test.web_jtop.service import service_status
+
+        allow_control = bool(self.args.web_control)
+        with_terminal = bool(self.args.web_terminal)
+        install_svc = bool(self.args.install_web_service)
+        uninstall_svc = bool(self.args.uninstall_web_service)
+        interactive_mode = (
+            sys.stdin.isatty()
+            and not self.args.yes
+            and not any((allow_control, with_terminal, install_svc, uninstall_svc))
+        )
+
+        if interactive_mode:
+            svc = service_status()
+            ttyd_state = "已安装" if shutil.which("ttyd") else "未安装"
+            svc_state = (
+                f"已安装（{'运行中' if svc['active'] else svc['state']}）"
+                if svc["installed"]
+                else "未安装"
+            )
+            print(f"\n[可选组件状态] ttyd: {ttyd_state} | 开机自启服务: {svc_state}")
+            print("1. 安装并启用 Web Jtop 开机自启（自动装 ttyd + 端口 1234 + 监控/控制/Web 终端）")
+            print("2. 仅本次前台启动（监控 + 硬件控制 + ttyd 终端，不安装自启）")
+            print("3. 仅本次前台启动（仅只读监控，无需 root 与 ttyd）")
+            print("4. 卸载 Web Jtop 自启服务（可选择是否同时卸载 ttyd）")
+            print("0. 返回主菜单")
+            choice = input("请选择操作 [1]: ").strip() or "1"
+            if choice == "0":
+                return 0
+            if choice == "1":
+                allow_control, with_terminal, install_svc = True, True, True
+            elif choice == "2":
+                allow_control, with_terminal = True, True
+            elif choice == "3":
+                allow_control, with_terminal = False, False
+            elif choice == "4":
+                uninstall_svc = True
+            else:
+                print("无效选项。", file=sys.stderr)
+                return 2
+
+        if install_svc and not allow_control and not with_terminal and not self.args.dry_run:
+            # Explicit --install-web-service without extra flags defaults to monitor-only unless flags are given.
+            pass
+
+        if (with_terminal or (install_svc and with_terminal)) and shutil.which("ttyd") is None and not self.args.dry_run:
+            print("检测到尚未安装可选依赖 ttyd（用于单端口内嵌 Web 终端）。")
+            if self._confirm("是否通过 apt 安装 ttyd？"):
+                rc = self._run(["apt-get", "update"], sudo=True, timeout=300)
+                if rc == 0:
+                    rc = self._run(["apt-get", "install", "-y", "ttyd"], sudo=True, timeout=600)
+                if rc == 0:
+                    self._run(["systemctl", "disable", "--now", "ttyd.service"], sudo=True, timeout=30)
+
+        cmd = [
+            sys.executable, "-m", "factory_test.web_jtop",
+            "--host", str(self.args.web_host),
+            "--port", str(self.args.web_port),
+            "--interval", str(self.args.web_interval),
+        ]
+        if allow_control:
+            cmd.append("--allow-control")
+        if with_terminal:
+            cmd.append("--with-terminal")
+        if self.args.web_terminal_auth:
+            cmd.extend(["--terminal-auth", str(self.args.web_terminal_auth)])
+        if self.args.web_token:
+            cmd.extend(["--token", str(self.args.web_token)])
+        if install_svc:
+            cmd.append("--install-service")
+        elif uninstall_svc:
+            cmd.append("--uninstall-service")
+
+        needs_sudo = allow_control or install_svc or uninstall_svc
+        if self.args.dry_run:
+            print(f"预演：执行 {'sudo ' if needs_sudo else ''}{' '.join(cmd)}")
+            return 0
+        rc = self._run(cmd, sudo=needs_sudo)
+        if rc == 0 and uninstall_svc and interactive_mode and shutil.which("ttyd") is not None:
+            if self._confirm("是否同时卸载可选软件包 ttyd？"):
+                self._run(["apt-get", "remove", "-y", "ttyd"], sudo=True, timeout=300)
+        return rc
 
     def _stress_duration_seconds(self) -> int:
         minutes = self.args.duration_minutes
@@ -511,6 +646,7 @@ class Toolbox:
         selected: str,
         config: Path | None = None,
         duration_seconds: int | None = None,
+        extra_args: list[str] | None = None,
     ) -> int:
         command = [
             sys.executable, "-m", "factory_test.main", "--config", str(config or Path(self.args.config)),
@@ -520,6 +656,8 @@ class Toolbox:
             if duration_seconds <= 0:
                 return 2
             command.extend(["--gpu-duration", str(duration_seconds)])
+        if extra_args:
+            command.extend(extra_args)
         command_timeout = max(1800, (duration_seconds or 0) + 1200)
         return self._run(command, sudo=True, timeout=command_timeout)
 
@@ -554,6 +692,13 @@ def _read_text(path: Path) -> str:
 
 def _package_version(name: str) -> str:
     return _capture(["dpkg-query", "-W", "-f=${Version}", name])
+
+
+def _detect_tensorrt_version() -> str:
+    for package in ("tensorrt", "libnvinfer11", "libnvinfer10", "libnvinfer8"):
+        if version := _package_version(package):
+            return version
+    return ""
 
 
 def _first_match(text: str, pattern: str, join: str = "") -> str:
@@ -640,7 +785,7 @@ def jetpack_major_from(version: str, release: str) -> int | None:
     if match := re.search(r"(?:^|\s)([4-9])(?:\.\d+)?", version):
         return int(match.group(1))
     if match := re.search(r"#\s*R(\d+)", release):
-        return {32: 4, 35: 5, 36: 6, 38: 7}.get(int(match.group(1)))
+        return {32: 4, 35: 5, 36: 6, 38: 7, 39: 7}.get(int(match.group(1)))
     return None
 
 

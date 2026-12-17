@@ -1,4 +1,5 @@
 #include <NvInfer.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime_api.h>
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
@@ -51,6 +52,15 @@ std::string dimsString(const nvinfer1::Dims& dims) {
     std::string text;
     for (int i = 0; i < dims.nbDims; ++i) text += (i ? "x" : "") + std::to_string(dims.d[i]);
     return text;
+}
+bool isSupportedTensorType(nvinfer1::DataType dtype) {
+    return dtype == nvinfer1::DataType::kFLOAT || dtype == nvinfer1::DataType::kHALF;
+}
+std::size_t elementSize(nvinfer1::DataType dtype) {
+    return dtype == nvinfer1::DataType::kHALF ? sizeof(__half) : sizeof(float);
+}
+const char* dataTypeName(nvinfer1::DataType dtype) {
+    return dtype == nvinfer1::DataType::kHALF ? "FP16" : "FP32";
 }
 float iou(const cv::Rect& a, const cv::Rect& b) {
     const int inter = (a & b).area(), total = a.area() + b.area() - inter;
@@ -111,9 +121,10 @@ int main(int argc, char** argv) {
             throw std::runtime_error("expected NCHW input, got " + dimsString(inputDims));
         if (outputDims.nbDims != 3 || outputDims.d[0] != 1)
             throw std::runtime_error("expected rank-3 YOLO output, got " + dimsString(outputDims));
-        if (engine->getTensorDataType(inputName) != nvinfer1::DataType::kFLOAT ||
-            engine->getTensorDataType(outputName) != nvinfer1::DataType::kFLOAT)
-            throw std::runtime_error("runner requires FP32 input and output tensors");
+        const auto inputType = engine->getTensorDataType(inputName);
+        const auto outputType = engine->getTensorDataType(outputName);
+        if (!isSupportedTensorType(inputType) || !isSupportedTensorType(outputType))
+            throw std::runtime_error("runner requires FP32 or FP16 input and output tensors");
 
         const int inputH = inputDims.d[2], inputW = inputDims.d[3];
         cv::Mat image = cv::imread(imagePath);
@@ -130,11 +141,27 @@ int main(int argc, char** argv) {
             const auto pixel = canvas.at<cv::Vec3b>(y, x);
             for (int c = 0; c < 3; ++c) input[c * inputH * inputW + y * inputW + x] = pixel[c] / 255.0F;
         }
-        std::vector<float> output(volume(outputDims));
-        cudaCheck(cudaMalloc(&deviceInput, input.size() * sizeof(float)), "cudaMalloc input");
-        cudaCheck(cudaMalloc(&deviceOutput, output.size() * sizeof(float)), "cudaMalloc output");
+        std::vector<__half> inputHalf;
+        const void* hostInputPtr = input.data();
+        const std::size_t inputBytes = input.size() * elementSize(inputType);
+        if (inputType == nvinfer1::DataType::kHALF) {
+            inputHalf.resize(input.size());
+            for (std::size_t i = 0; i < input.size(); ++i) inputHalf[i] = __float2half(input[i]);
+            hostInputPtr = inputHalf.data();
+        }
+        const std::size_t outputCount = volume(outputDims);
+        const std::size_t outputBytes = outputCount * elementSize(outputType);
+        std::vector<float> output(outputCount);
+        std::vector<__half> outputHalf;
+        void* hostOutputPtr = output.data();
+        if (outputType == nvinfer1::DataType::kHALF) {
+            outputHalf.resize(outputCount);
+            hostOutputPtr = outputHalf.data();
+        }
+        cudaCheck(cudaMalloc(&deviceInput, inputBytes), "cudaMalloc input");
+        cudaCheck(cudaMalloc(&deviceOutput, outputBytes), "cudaMalloc output");
         cudaCheck(cudaStreamCreate(&cudaStream), "cudaStreamCreate");
-        cudaCheck(cudaMemcpyAsync(deviceInput, input.data(), input.size() * sizeof(float), cudaMemcpyHostToDevice, cudaStream), "copy input");
+        cudaCheck(cudaMemcpyAsync(deviceInput, hostInputPtr, inputBytes, cudaMemcpyHostToDevice, cudaStream), "copy input");
         if (!context->setTensorAddress(inputName, deviceInput) || !context->setTensorAddress(outputName, deviceOutput))
             throw std::runtime_error("setTensorAddress failed");
         // Initialize CUDA kernels and TensorRT execution state before timing.
@@ -142,9 +169,12 @@ int main(int argc, char** argv) {
         cudaCheck(cudaStreamSynchronize(cudaStream), "warm-up synchronize");
         const auto started = std::chrono::steady_clock::now();
         if (!context->enqueueV3(cudaStream)) throw std::runtime_error("enqueueV3 failed");
-        cudaCheck(cudaMemcpyAsync(output.data(), deviceOutput, output.size() * sizeof(float), cudaMemcpyDeviceToHost, cudaStream), "copy output");
+        cudaCheck(cudaMemcpyAsync(hostOutputPtr, deviceOutput, outputBytes, cudaMemcpyDeviceToHost, cudaStream), "copy output");
         cudaCheck(cudaStreamSynchronize(cudaStream), "inference synchronize");
         const double inferenceMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+        if (outputType == nvinfer1::DataType::kHALF) {
+            for (std::size_t i = 0; i < outputCount; ++i) output[i] = __half2float(outputHalf[i]);
+        }
         cudaStreamDestroy(cudaStream); cudaStream = nullptr;
         cudaFree(deviceOutput); deviceOutput = nullptr;
         cudaFree(deviceInput); deviceInput = nullptr;
@@ -195,7 +225,8 @@ int main(int argc, char** argv) {
         }
         report << "\n  ]\n}\n";
         std::cout << "YOLOv8 TensorRT inference PASS\n  input tensor : " << inputName << ' ' << dimsString(inputDims)
-                  << "\n  output tensor: " << outputName << ' ' << dimsString(outputDims) << "\n  detections   : " << detections.size()
+                  << " (" << dataTypeName(inputType) << ")\n  output tensor: " << outputName << ' ' << dimsString(outputDims)
+                  << " (" << dataTypeName(outputType) << ")\n  detections   : " << detections.size()
                   << "\n  inference    : " << std::fixed << std::setprecision(3) << inferenceMs
                   << " ms\n  output image : " << outputPath << "\n  JSON report  : " << reportPath << '\n';
         return 0;

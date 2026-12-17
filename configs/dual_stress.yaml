@@ -5,27 +5,42 @@ environment:
   enabled: true
   auto_install: true
   cuda_package: nvidia-jetpack
-  gpu_burn_repository: https://github.com/wilicc/gpu-burn.git
-  gpu_burn_revision: master
-  gpu_burn_source_dir: /opt/src/gpu-burn
   gpu_burn_compute: 87
 
 tests:
   gpu_stress:
     enabled: true
-    executable: /opt/jetson-gpu-burn/gpu_burn
+    backend: gpu_gemm
+    executable: /opt/jetson-factory-stress/gpu_gemm_burn
+    gemm_matrix_n: 4096
     duration: 600
+    cooldown_seconds: 15
     strict_duration: true
     startup_grace: 10
     timeout_grace: 120
     cpu_stress: true
     cpu_workers: 0
+    cpu_method: matrixprod
+    reserve_cpu0: true
+    # auto: Orin NX / AGX Orin 自动启用双 DLA；Orin Nano 自动跳过
+    dla_stress: auto
+    dla_engine_dir: /opt/jetson-factory-stress/engines
+    dla_batch_size: 8
+    dla_burst_seconds: 20
+    # 可选解锁峰值电流测最大功耗（默认关闭，仅传 --unlock-peak-current 或交互确认后开启，结束自动恢复）
+    unlock_peak_current: false
+    peak_curr_max_ma: 2120
+    peak_curr_crit_ma: 2520
     sample_interval_ms: 1000
     live_display: true
     min_sample_ratio: 0.8
     min_gpu_utilization_avg: 80
-    min_cpu_utilization_avg: 80
+    min_cpu_utilization_avg: 75
     max_gpu_temperature_c: 85
     max_cpu_temperature_c: 90
+    emergency_stop_temp_c: 92
     configure_power: true
     restore_clocks: true
+    # auto: 仅当可选组件 Web Jtop 已运行时自动联动；设为 true 则压测期间临时拉起
+    web_jtop: auto
+    web_jtop_port: 1234
