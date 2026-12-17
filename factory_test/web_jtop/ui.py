@@ -677,13 +677,19 @@ async function init() {
       const info = await infoRes.json();
       state.info = info;
       $("modelName").textContent = info.model || info.hostname || "Jetson";
-      $("stackMeta").textContent = [
+      const stackParts = [
         `Host ${info.hostname}`,
         `JetPack ${info.jetpack}`,
         `L4T ${info.l4t}`,
         `CUDA ${info.cuda}`,
         `TRT ${info.tensorrt}`,
-      ].join(" · ");
+      ];
+      if (info.dtb?.available) {
+        const ovCnt = (info.dtb.overlays || []).length;
+        const ovTag = ovCnt ? ` +${ovCnt} ov` : "";
+        stackParts.push(`DTB ${info.dtb.fdt_name}${ovTag}`);
+      }
+      $("stackMeta").textContent = stackParts.join(" · ");
 
       const modeLabels = ["监控"];
       if (info.control?.enabled) {

@@ -29,6 +29,7 @@ MENU = (
     ("5", "创建 YOLO C++ / TensorRT 环境", "yolo-cpp"),
     ("6", "运行满载烤机并记录温度曲线（NX自动含双DLA，可选解锁峰值电流）", "basic-test"),
     ("7", "局域网 Web Jtop（可选安装：监控 / 控制 / Web 终端，默认端口 1234）", "web-jtop"),
+    ("8", "设备树配置（USB3.2 / UARTB / GMSL2 一键切换与回滚）", "dtb"),
     ("0", "退出", "exit"),
 )
 
@@ -55,6 +56,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--web-token", help="Web Jtop 控制接口可选访问令牌")
     parser.add_argument("--install-web-service", action="store_true", help="安装并启动 Web Jtop systemd 开机自启")
     parser.add_argument("--uninstall-web-service", action="store_true", help="卸载 Web Jtop systemd 开机自启")
+    parser.add_argument("--dtb-profile", choices=["usb", "usb-uartb"], help="从 board_dts 自动匹配并应用载板配置（usb 或 usb-uartb）")
+    parser.add_argument("--dtb-file", help="指定本地自定义 .dtb 文件路径")
+    parser.add_argument("--dtb-overlay", action="append", default=[], help="叠加一个或多个 .dtbo 文件路径（可重复传入）")
+    parser.add_argument("--dtb-clear-overlays", action="store_true", help="不继承现有 OVERLAYS（仅使用本次显式传入的 --dtb-overlay）")
+    parser.add_argument("--dtb-repo-dir", help="离线使用本地 board_dts 目录路径")
+    parser.add_argument("--dtb-refresh", action="store_true", help="忽略本地缓存，重新从 GitHub board_dts 下载最新 DTB")
+    parser.add_argument("--dtb-rollback", choices=["latest", "primary"], help="回滚 extlinux.conf（latest=最近备份，primary=原厂默认）")
+    parser.add_argument("--dtb-force", action="store_true", help="忽略模组 SKU compatible 不匹配校验（高风险）")
     parser.add_argument("--internal-switch-mirror", choices=["official", "ustc", "tuna"], help=argparse.SUPPRESS)
     return parser.parse_args(argv)
 
@@ -77,7 +86,7 @@ class Toolbox:
         while True:
             self._print_menu()
             try:
-                choice = input("请选择 [0-7]: ").strip()
+                choice = input("请选择 [0-8]: ").strip()
             except (EOFError, KeyboardInterrupt):
                 print()
                 return 0
@@ -100,6 +109,7 @@ class Toolbox:
             "yolo-cpp": self.setup_yolo_cpp,
             "basic-test": self.basic_test,
             "web-jtop": self.run_web_jtop,
+            "dtb": self.manage_dtb,
         }
         return handlers[action]()
 
@@ -614,6 +624,199 @@ class Toolbox:
             if self._confirm("是否同时卸载可选软件包 ttyd？"):
                 self._run(["apt-get", "remove", "-y", "ttyd"], sudo=True, timeout=300)
         return rc
+
+    def manage_dtb(self) -> int:
+        from factory_test.dtb_manager import (
+            PROFILE_LABELS,
+            apply_dtb_configuration,
+            check_gmsl2_kernel_modules,
+            current_dtb_summary,
+            detect_board_identity,
+            fetch_board_dts_file,
+            list_boot_backups,
+            list_installed_overlays,
+            resolve_catalog_dtb,
+            rollback_extlinux,
+        )
+
+        identity = detect_board_identity()
+        status = current_dtb_summary()
+        profile = self.args.dtb_profile
+        dtb_file = Path(self.args.dtb_file).expanduser() if self.args.dtb_file else None
+        overlays = [Path(p).expanduser() for p in (self.args.dtb_overlay or [])]
+        keep_overlays = not bool(self.args.dtb_clear_overlays)
+        rollback_mode = self.args.dtb_rollback
+        repo_dir = Path(self.args.dtb_repo_dir).expanduser() if self.args.dtb_repo_dir else None
+
+        non_interactive_action = any((profile, dtb_file, overlays, rollback_mode, self.args.dtb_clear_overlays))
+
+        if not non_interactive_action:
+            self._print_dtb_status(identity, status, check_gmsl2_kernel_modules(identity.kernel_release))
+            if not sys.stdin.isatty() or self.args.dry_run:
+                return 0
+            print("请选择设备树操作：")
+            print(" 1. 一键应用载板配置：USB 3.2（从 board_dts 自动匹配，保留现有 GMSL2/Overlay）")
+            print(" 2. 一键应用载板配置：USB 3.2 + UARTB（启用 /dev/ttyTHS3，保留现有 GMSL2/Overlay）")
+            print(" 3. 从本地文件替换自定义基础 DTB（.dtb）")
+            print(" 4. 叠加或重置设备树 Overlay（.dtbo，含 GMSL2 校验）")
+            print(" 5. 一键回滚到最近一次备份")
+            print(" 6. 一键切回原厂默认启动项（primary）")
+            print(" 0. 返回主菜单")
+            choice = input("请选择 [0-6]: ").strip()
+            if choice == "0" or not choice:
+                return 0
+            if choice == "1":
+                profile = "usb"
+            elif choice == "2":
+                profile = "usb-uartb"
+            elif choice == "3":
+                raw = input("请输入本地 .dtb 文件路径: ").strip()
+                if not raw:
+                    return 0
+                dtb_file = Path(raw).expanduser()
+            elif choice == "4":
+                available = list_installed_overlays()
+                if available:
+                    print("当前 /boot 中已发现的 Overlay（含 GMSL2）：")
+                    for idx, ov in enumerate(available, 1):
+                        tag = " [GMSL2]" if ("zuojisi" in ov.name.lower() or "gmsl" in ov.name.lower()) else ""
+                        print(f"  {idx}. {ov}{tag}")
+                raw = input("输入要叠加的 .dtbo 路径（或输入 clear 清空现有 Overlay）: ").strip()
+                if not raw:
+                    return 0
+                if raw.lower() == "clear":
+                    keep_overlays = False
+                else:
+                    overlays = [Path(raw).expanduser()]
+            elif choice == "5":
+                rollback_mode = "latest"
+            elif choice == "6":
+                rollback_mode = "primary"
+            else:
+                print("无效选项。", file=sys.stderr)
+                return 2
+
+        # Rollback path
+        if rollback_mode:
+            if not self.args.dry_run and os.geteuid() != 0:
+                if not self._confirm(f"确认执行设备树回滚（{rollback_mode}）？"):
+                    return 0
+                return self._run(
+                    [sys.executable, "-m", "factory_test.toolbox", "--action", "dtb", "--dtb-rollback", rollback_mode, "--yes"],
+                    sudo=True,
+                )
+            if self.args.dry_run:
+                print(f"预演：回滚 /boot/extlinux/extlinux.conf -> {rollback_mode}")
+                return 0
+            ok, msg = rollback_extlinux(to_primary=(rollback_mode == "primary"))
+            print(msg, file=sys.stdout if ok else sys.stderr)
+            return 0 if ok else 1
+
+        # Resolve DTB from board_dts catalog if profile requested.
+        menu_desc = ""
+        if profile:
+            rel_path, err = resolve_catalog_dtb(profile, identity)
+            if err or not rel_path:
+                print(f"匹配 board_dts 失败: {err}", file=sys.stderr)
+                return 2
+            print(f"自动匹配 board_dts ({PROFILE_LABELS[profile]}): {rel_path}")
+            if self.args.dry_run:
+                print(f"预演：校验并应用 {rel_path}（保留现有 Overlay={keep_overlays}）")
+                return 0
+            # Re-exec with sudo before writing cache / /boot if non-root.
+            if os.geteuid() != 0:
+                if status.get("overlays") and keep_overlays:
+                    print(f"将自动保留当前 Overlay: {', '.join(status['overlay_names'])}")
+                if not self._confirm("将校验 DTB/Overlay、备份 extlinux.conf 并新增独立启动项（保留 primary 回退），继续吗？"):
+                    return 0
+                cmd = [sys.executable, "-m", "factory_test.toolbox", "--action", "dtb", "--dtb-profile", profile, "--yes"]
+                if not keep_overlays:
+                    cmd.append("--dtb-clear-overlays")
+                for ov in overlays:
+                    cmd.extend(["--dtb-overlay", str(ov)])
+                if repo_dir:
+                    cmd.extend(["--dtb-repo-dir", str(repo_dir)])
+                if self.args.dtb_refresh:
+                    cmd.append("--dtb-refresh")
+                if self.args.dtb_force:
+                    cmd.append("--dtb-force")
+                return self._run(cmd, sudo=True)
+            fetched, fetch_msg = fetch_board_dts_file(rel_path, repo_dir=repo_dir, refresh=bool(self.args.dtb_refresh))
+            if not fetched:
+                print(fetch_msg, file=sys.stderr)
+                return 1
+            print(fetch_msg)
+            dtb_file = fetched
+            menu_desc = f"Jetson_test {profile.upper()} ({fetched.name})"
+        else:
+            if not self.args.dry_run and os.geteuid() != 0:
+                if not self._confirm("将校验 DTB/Overlay、备份 extlinux.conf 并新增独立启动项（保留 primary 回退），继续吗？"):
+                    return 0
+                cmd = [sys.executable, "-m", "factory_test.toolbox", "--action", "dtb", "--yes"]
+                if dtb_file:
+                    cmd.extend(["--dtb-file", str(dtb_file)])
+                if not keep_overlays:
+                    cmd.append("--dtb-clear-overlays")
+                for ov in overlays:
+                    cmd.extend(["--dtb-overlay", str(ov)])
+                if self.args.dtb_force:
+                    cmd.append("--dtb-force")
+                return self._run(cmd, sudo=True)
+
+        ok, info = apply_dtb_configuration(
+            source_dtb=dtb_file,
+            overlays=overlays,
+            keep_existing_overlays=keep_overlays,
+            menu_description=menu_desc,
+            force=bool(self.args.dtb_force),
+            dry_run=bool(self.args.dry_run),
+            identity=identity,
+        )
+        if not ok:
+            print("设备树校验或写入失败（未改动现有启动配置）：", file=sys.stderr)
+            for err in info.get("errors", []):
+                print(f"  ✗ {err}", file=sys.stderr)
+            for warn in info.get("warnings", []):
+                print(f"  ! {warn}", file=sys.stderr)
+            return 1
+
+        for warn in info.get("warnings", []):
+            print(f"  ! 提示: {warn}")
+        prefix = "[预演] " if info.get("dry_run") else ""
+        print(f"\n{prefix}设备树配置已就绪：")
+        print(f"  原默认项 : {info['previous_default']} -> 新默认项: {info['new_default']}（原厂 primary 已完整保留）")
+        print(f"  基础 DTB : {info['fdt']} (sha256:{info['fdt_sha256_short']}...)")
+        print(f"  OVERLAYS : {', '.join(info['overlays']) if info['overlays'] else '无'}")
+        if info.get("overlay_merged_ok"):
+            print("  合并校验 : fdtoverlay 离线预合并 PASS（零冲突）")
+        if info.get("backup_path"):
+            print(f"  备份文件 : {info['backup_path']}")
+        if not info.get("dry_run"):
+            print("  注意     : 仅影响 Kernel DTB/DTBO（不含 MB1 Pinmux）；请核对无误后执行 sudo reboot 生效。")
+            print("             如需撤销，随时运行菜单 8 -> 回滚，或在开机 3 秒菜单选回 primary。")
+        return 0
+
+    @staticmethod
+    def _print_dtb_status(identity, status: dict, gmsl_mods: dict[str, bool]) -> None:
+        mods_ok = all(gmsl_mods.values())
+        mods_text = "已安装 (z_max96724 + z_ar0820)" if mods_ok else "未完整安装"
+        overlays = ", ".join(status.get("overlay_names") or []) or "无"
+        sections = [
+            ("本机硬件识别", [
+                ("模组型号", identity.model),
+                ("模组 SKU", f"{identity.sku or '未知'}（{identity.sku_label}）"),
+                ("L4T / 目录", f"{identity.l4t_release} -> {identity.jetpack_dir or '未映射'}"),
+                ("内核版本", identity.kernel_release),
+            ]),
+            ("当前生效设备树（extlinux.conf）", [
+                ("默认启动项", status.get("active_label") or "未检测到"),
+                ("基础 DTB", status.get("fdt") or "默认固件 DTB"),
+                ("叠加层", overlays),
+                ("GMSL2 驱动", mods_text),
+                ("历史备份", f"{status.get('backups', 0)} 份"),
+            ]),
+        ]
+        print(_format_info_panel("设备树与载板配置状态", sections))
 
     def _stress_duration_seconds(self) -> int:
         minutes = self.args.duration_minutes

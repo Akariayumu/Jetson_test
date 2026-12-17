@@ -21,6 +21,7 @@ cd Jetson_test
 5. 创建 YOLO C++ / TensorRT 环境
 6. 运行满载烤机并记录温度曲线（NX自动含双DLA，可选解锁峰值电流）
 7. 局域网 Web Jtop（可选安装：监控 / 控制 / Web 终端，默认端口 1234）
+8. 设备树配置（USB3.2 / UARTB / GMSL2 一键切换与回滚）
 0. 退出
 ```
 
@@ -38,6 +39,8 @@ python3 -m factory_test.toolbox --action yolo-cpp --workspace ~/jetson-workspace
 python3 -m factory_test.toolbox --action basic-test --duration-minutes 5 --yes
 # 可选组件：安装并启用局域网 Web Jtop（含硬件控制 + ttyd 终端，端口 1234）
 python3 -m factory_test.toolbox --action web-jtop --web-control --web-terminal --install-web-service --yes
+# 设备树配置：自动匹配 board_dts（USB3.2 + UARTB）并保留现有 GMSL2 Overlay
+python3 -m factory_test.toolbox --action dtb --dtb-profile usb-uartb
 ```
 
 ## 系统信息
@@ -168,6 +171,29 @@ sudo python3 -m factory_test.web_jtop --install-service --port 1234 --allow-cont
 
 # 卸载自启服务
 sudo python3 -m factory_test.web_jtop --uninstall-service
+```
+
+## 设备树配置（对接 `board_dts` + 自动兼容 GMSL2）
+
+菜单第 8 项采用「基础载板 DTB（来自 `Akariayumu/board_dts`）+ 相机 Overlay（`.dtbo`）解耦组合」设计，无需维护几十份静态排列组合文件：
+
+- **自动识别硬件**：读取 `/proc/device-tree/compatible`（区分 `p3767-0000` NX 16G、`p3767-0001` NX 8G、`p3767-0003` Nano 8G 量产、`p3767-0005` Nano 8G DevKit、`p3767-0004` Nano 4G）与 `/etc/nv_tegra_release`，自动匹配对应版本的 `USB 3.2` 或 `USB 3.2 + UARTB` DTB（支持在线拉取缓存或 `--dtb-repo-dir` 本地离线目录）。
+- **自动保留 GMSL2**：替换基础 DTB 时自动继承当前已启用的 `OVERLAYS`（如 `tegra234-p3737-camera-zuojisi-overlay.dtbo`），彻底避免与 `jetson-io` 互相覆盖；并顺带检查 `z_max96724.ko` 等驱动模块是否已安装。
+- **四重防变砖护栏**：FDT 二进制魔数校验 → `compatible` 跨模组匹配校验 → `fdtoverlay` 离线真实合并预演 → 独立写入 `LABEL JetsonTestCustom` 并完整保留原厂 `primary` 回退项与 `/boot/extlinux/backups/` 历史备份。
+- **一键回滚**：随时可恢复到最近备份（`--dtb-rollback latest`）或切回原厂默认启动项（`--dtb-rollback primary`）。
+
+```bash
+# 查看当前生效设备树、Overlay 与 GMSL2 驱动状态
+python3 -m factory_test.toolbox --action dtb
+
+# 一键应用 USB 3.2 + UARTB（自动匹配本机 SKU & JetPack，自动保留现有 GMSL2）
+python3 -m factory_test.toolbox --action dtb --dtb-profile usb-uartb
+
+# 离线产线指定本地 board_dts 目录
+python3 -m factory_test.toolbox --action dtb --dtb-profile usb-uartb --dtb-repo-dir /path/to/board_dts
+
+# 一键回滚到上一次配置或原厂 primary
+python3 -m factory_test.toolbox --action dtb --dtb-rollback latest
 ```
 
 ## 直接运行产测框架

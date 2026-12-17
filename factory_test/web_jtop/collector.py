@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from .control import STRESS_STATUS_PATH, read_stress_status
+from factory_test.dtb_manager import current_dtb_summary
 
 
 def _read_text(path: Path) -> str:
@@ -186,6 +187,7 @@ class JetsonCollector:
             "tensorrt": tensorrt or "未检测到",
             "power_mode": self._read_power_mode(force=True),
             "ips": list_lan_ipv4_addresses(),
+            "dtb": current_dtb_summary(),
         }
         self._static_info_cache = info
         return dict(info)
