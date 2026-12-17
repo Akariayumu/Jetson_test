@@ -710,6 +710,9 @@ async function init() {
           };
           $("termAuthHint").textContent = authMap[info.terminal.auth_mode] || "";
           modeLabels.push("ttyd Web终端");
+          if (new URLSearchParams(window.location.search).get("terminal") === "1") {
+            openTerminalPanel(true);
+          }
         } else {
           $("termToggleBtn").disabled = true;
           $("termToggleBtn").title = info.terminal.error || "ttyd 未运行";
