@@ -97,8 +97,8 @@ class TtydManager:
             "-p", str(port),
             "-b", self.base_path,
             "-W",
-            "-t", "fontSize=14",
-            "-t", 'theme={"background":"#0b0f17","foreground":"#e5edf8","cursor":"#76b900","selectionBackground":"#233049"}',
+            "-t", "fontSize=13",
+            "-t", 'theme={"background":"#0a0a0a","foreground":"#e5e5e5","cursor":"#76b900","selectionBackground":"#262626"}',
         ]
         shell_cmd = self._build_auth_and_shell_cmd(cmd)
         cmd.extend(shell_cmd)
