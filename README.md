@@ -9,7 +9,7 @@
   <img src="https://img.shields.io/badge/TensorRT-8%20%7C%2010%20%7C%2011.4-22c55e?style=flat-square" alt="TensorRT Support" />
   <img src="https://img.shields.io/badge/CUDA-12%20%7C%2013.2-0ea5e9?style=flat-square" alt="CUDA Support" />
   <img src="https://img.shields.io/badge/Python-3.10%2B-3b82f6?style=flat-square&logo=python&logoColor=white" alt="Python" />
-  <img src="https://img.shields.io/badge/Tests-81%20Passed-10b981?style=flat-square" alt="Tests" />
+  <img src="https://img.shields.io/badge/Tests-83%20Passed-10b981?style=flat-square" alt="Tests" />
 </p>
 
 <p align="center">
@@ -24,7 +24,8 @@
 |---|---|---|
 | **系统信息与启动自检** | 一键面板展示型号、SN、JetPack/L4T/CUDA/NVCC/TensorRT（兼容 `libnvinfer11`）、功耗模式、内存与磁盘 | JetPack 5 / 6 / 7.2+ |
 | **全芯片满载烤机** | 内置 cuBLAS FP16 Tensor Core GEMM（零 GitHub 外网依赖）+ CPU `matrixprod` + **Orin NX/AGX 自动双 DLA 并发**（Orin Nano 自动跳过）+ **可选解锁峰值电流测极限功耗** + 15s 降温恢复与 `TJ` 急停看门狗 | Orin Nano / NX / AGX |
-| **局域网 Web Jtop（可选）** | 零第三方 Python 依赖，替代 JetPack 7.2 不可用的官方 `jtop`；默认端口 `1234`，提供实时曲线、CSV 导出、网页硬件控制（功耗模式/锁频/风扇）、**单端口内嵌 `ttyd` Web 终端**与 `systemd` 开机自启 | 任意局域网 PC / 手机浏览器 |
+| **局域网 Web Jtop（可选）** | 零第三方 Python 依赖，直读内核 `sysfs` / `tegrastats`（不受版本映射限制，且与原版 `jtop` 互不冲突）；默认端口 `1234`，提供实时曲线、CSV 导出、网页硬件控制（功耗模式/锁频/风扇）、**单端口内嵌 `ttyd` Web 终端**与 `systemd` 开机自启 | 任意局域网 PC / 手机浏览器 |
+| **原版 `jtop` 管理（可选）** | 调用 [`rbonghi/jetson_stats`](https://github.com/rbonghi/jetson_stats) 官方脚本（`uv` 独立环境），支持一键安装、升级、卸载与免 `sudo` 运行（上游 `master` 已支持 JetPack 7.2 / L4T R39） | 本机 / SSH 终端 |
 | **安全设备树管理（DTB/DTBO）** | 自动识别模组 SKU（含 Nano 量产 `p3767-0003` 与 DevKit `p3767-0005`）与 L4T 版本，对接 [`Akariayumu/board_dts`](https://github.com/Akariayumu/board_dts) 一键应用 USB 3.2 / UARTB，**自动保留并预合并校验 GMSL2 Overlay**，四重防变砖 + 一键回滚 | C1901 / C1902 / C1903 / C2401 等载板 |
 | **YOLO Python & C++ 验证** | Python `uv` 自动配置 GPU 环境；C++ 端到端推理自动兼容 **TensorRT 10 与 TensorRT 11（Strongly Typed FP16/FP32）**，输出检测框图片与 JSON 报告 | JetPack 6 / 7.2+ |
 
@@ -34,7 +35,7 @@
 
 ```mermaid
 flowchart LR
-    Entry["./start_factory_test.sh<br/>只读启动自检 + 交互菜单 [0-8]"]
+    Entry["./start_factory_test.sh<br/>只读启动自检 + 交互菜单 [0-9]"]
 
     subgraph Base["基础配置与 AI 验证"]
         M1["1. 系统信息面板"]
@@ -56,10 +57,11 @@ flowchart LR
         Term["单端口 /terminal/ 反向代理<br/>127.0.0.1 ttyd (系统登录)"]
     end
 
-    subgraph DTB["8. 设备树一键切换与回滚"]
-        BoardDTS["Akariayumu/board_dts<br/>USB 3.2 / USB+UARTB (在线或离线)"]
+    subgraph DTB["8-9. 设备树切换 & 原版 jtop 管理"]
+        BoardDTS["8. Akariayumu/board_dts<br/>USB 3.2 / USB+UARTB (在线或离线)"]
         GMSL["自动保留 GMSL2 .dtbo<br/>fdtoverlay 合并预演 + .ko 检查"]
         Boot["隔离 LABEL JetsonTestCustom<br/>完整保留 primary 回退与备份"]
+        Jtop["9. rbonghi/jetson_stats 官方脚本<br/>uv 独立环境一键安装 / 升级 / 卸载"]
     end
 
     Entry --> Base
@@ -91,6 +93,7 @@ cd Jetson_test
 6. 运行满载烤机并记录温度曲线（NX自动含双DLA，可选解锁峰值电流）
 7. 局域网 Web Jtop（可选安装：监控 / 控制 / Web 终端，默认端口 1234）
 8. 设备树配置（USB3.2 / UARTB / GMSL2 一键切换与回滚）
+9. 安装/升级/卸载原版 jtop（jetson-stats 官方脚本）
 0. 退出
 ```
 
@@ -114,6 +117,9 @@ python3 -m factory_test.toolbox --action web-jtop --web-control --web-terminal -
 
 # 一键应用 board_dts 载板设备树（USB 3.2 + UARTB），自动保留现有 GMSL2 Overlay
 python3 -m factory_test.toolbox --action dtb --dtb-profile usb-uartb
+
+# 可选通过官方脚本一键安装或升级原版 jtop（与局域网 Web Jtop 并存）
+python3 -m factory_test.toolbox --action jtop --yes
 ```
 
 ---
@@ -130,7 +136,7 @@ python3 -m factory_test.toolbox --action dtb --dtb-profile usb-uartb
 
 ### 2. 局域网 Web Jtop + 单端口内嵌 `ttyd` Web 终端（可选安装，端口 `1234`）
 
-不依赖官方 `jetson-stats`，在 **JetPack 7.2 / L4T R39** 上开箱即用；默认不随基础环境强制安装，通过菜单 `7` 按需安装/卸载（总内存占用仅 **~14 MB**）：
+零第三方 Python 依赖，直接读取内核 `sysfs / hwmon / ina3221` 与 `tegrastats`，在 **JetPack 6 / 7.2（L4T R39）** 上开箱即用；默认不随基础环境强制安装，通过菜单 `7` 按需安装/卸载（总内存占用仅 **~14 MB**），且可与菜单 `9` 安装的社区原版 `jtop`（`rbonghi/jetson_stats`）并存运行：
 
 - **实时遥测**：8 核独立负载与频率、GPU/EMC 频率、RAM/磁盘/网卡速率、9 温区、`ina3221` 三轨功率/电压/电流、风扇 PWM/RPM、`OC1–OC3` 过流事件增量、5 分钟 Canvas 趋势图与一键导出 CSV。
 - **网页硬件控制**（`--allow-control`）：一键切换 `/etc/nvpmodel.conf` 全部功耗模式、锁频/动态调频、风扇静音（自动切 `user_space` 防内核拉回）/自动（恢复 `step_wise` + `nvfancontrol`）/满速及 PWM 滑块；支持可选 `--token` 鉴权。

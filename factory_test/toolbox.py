@@ -4,10 +4,12 @@ import argparse
 import hashlib
 import json
 import os
+import pwd
 import shutil
 import subprocess
 import sys
 import re
+import tempfile
 import unicodedata
 from pathlib import Path
 from typing import Callable, Sequence
@@ -30,7 +32,17 @@ MENU = (
     ("6", "运行满载烤机并记录温度曲线（NX自动含双DLA，可选解锁峰值电流）", "basic-test"),
     ("7", "局域网 Web Jtop（可选安装：监控 / 控制 / Web 终端，默认端口 1234）", "web-jtop"),
     ("8", "设备树配置（USB3.2 / UARTB / GMSL2 一键切换与回滚）", "dtb"),
+    ("9", "安装/升级/卸载原版 jtop（jetson-stats 官方脚本）", "jtop"),
     ("0", "退出", "exit"),
+)
+
+JTOP_INSTALL_URLS = (
+    "https://github.com/rbonghi/jetson_stats/raw/master/scripts/install_jtop_torun_without_sudo.sh",
+    "https://raw.githubusercontent.com/rbonghi/jetson_stats/master/scripts/install_jtop_torun_without_sudo.sh",
+)
+JTOP_UPGRADE_URLS = (
+    "https://github.com/rbonghi/jetson_stats/raw/master/scripts/upgrade-jtop.sh",
+    "https://raw.githubusercontent.com/rbonghi/jetson_stats/master/scripts/upgrade-jtop.sh",
 )
 
 
@@ -64,6 +76,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--dtb-refresh", action="store_true", help="忽略本地缓存，重新从 GitHub board_dts 下载最新 DTB")
     parser.add_argument("--dtb-rollback", choices=["latest", "primary"], help="回滚 extlinux.conf（latest=最近备份，primary=原厂默认）")
     parser.add_argument("--dtb-force", action="store_true", help="忽略模组 SKU compatible 不匹配校验（高风险）")
+    parser.add_argument("--jtop-mode", choices=["auto", "install", "upgrade", "uninstall"], help="原版 jtop 操作模式（auto=未装则安装/已装则升级）")
+    parser.add_argument("--jtop-ref", help="可选覆盖 jetson-stats 安装源（默认上游 git master）")
     parser.add_argument("--internal-switch-mirror", choices=["official", "ustc", "tuna"], help=argparse.SUPPRESS)
     return parser.parse_args(argv)
 
@@ -86,7 +100,7 @@ class Toolbox:
         while True:
             self._print_menu()
             try:
-                choice = input("请选择 [0-8]: ").strip()
+                choice = input("请选择 [0-9]: ").strip()
             except (EOFError, KeyboardInterrupt):
                 print()
                 return 0
@@ -110,6 +124,7 @@ class Toolbox:
             "basic-test": self.basic_test,
             "web-jtop": self.run_web_jtop,
             "dtb": self.manage_dtb,
+            "jtop": self.manage_jtop,
         }
         return handlers[action]()
 
@@ -129,13 +144,14 @@ class Toolbox:
         sudo: bool = False,
         timeout: int | None = None,
         cwd: Path | None = None,
+        env: dict[str, str] | None = None,
     ) -> int:
         cmd = (["sudo"] if sudo and os.geteuid() != 0 else []) + command
         print("+", subprocess.list2cmdline(cmd))
         if self.args.dry_run:
             return 0
         try:
-            return subprocess.run(cmd, check=False, timeout=timeout, cwd=cwd).returncode
+            return subprocess.run(cmd, check=False, timeout=timeout, cwd=cwd, env=env).returncode
         except (OSError, subprocess.TimeoutExpired) as exc:
             print(f"执行失败: {exc}", file=sys.stderr)
             return 1
@@ -818,6 +834,153 @@ class Toolbox:
         ]
         print(_format_info_panel("设备树与载板配置状态", sections))
 
+    def manage_jtop(self) -> int:
+        target_user, target_home, user_err = _resolve_jtop_target_user()
+        if user_err or not target_user or not target_home:
+            print(user_err or "无法识别目标普通用户。", file=sys.stderr)
+            return 2
+
+        status = _detect_jtop_status(target_home)
+        self._print_jtop_status(target_user, status)
+
+        mode = self.args.jtop_mode
+        if not mode:
+            if sys.stdin.isatty() and not self.args.yes:
+                print("\n可选操作:")
+                print("  1. 安装/重装原版 jtop（rbonghi/jetson_stats 官方脚本，免 sudo 运行）")
+                print("  2. 升级原版 jtop（rbonghi/jetson_stats 官方升级脚本）")
+                print("  3. 卸载原版 jtop（停止 jtop.service 并清理 venv 与软链）")
+                print("  0. 返回主菜单")
+                try:
+                    choice = input("请选择 [0-3]: ").strip()
+                except (EOFError, KeyboardInterrupt):
+                    print()
+                    return 0
+                mode = {"1": "install", "2": "upgrade", "3": "uninstall"}.get(choice)
+                if choice == "0" or not choice:
+                    return 0
+                if not mode:
+                    print("无效选项。", file=sys.stderr)
+                    return 2
+            else:
+                mode = "auto"
+
+        if mode == "auto":
+            mode = "upgrade" if status["installed"] else "install"
+
+        if mode == "uninstall":
+            return self._uninstall_jtop(target_home, status)
+        return self._install_or_upgrade_jtop(mode, target_user, target_home)
+
+    @staticmethod
+    def _print_jtop_status(target_user: str, status: dict[str, object]) -> None:
+        installed_text = f"已安装（{status['version'] or '版本未知'}）" if status["installed"] else "未安装"
+        svc_text = str(status["service"])
+        web_svc = str(status["web_jtop_service"])
+        sections = [
+            ("原版 jtop (rbonghi/jetson_stats)", [
+                ("安装状态", installed_text),
+                ("执行用户", target_user),
+                ("命令路径", str(status["bin_path"] or "未找到")),
+                ("独立环境", str(status["venv_dir"]) if status["venv_exists"] else "未创建"),
+                ("jtop.service", svc_text),
+                ("Web Jtop 共存", f"jetson-web-jtop.service: {web_svc}（互不冲突）"),
+            ]),
+        ]
+        print(_format_info_panel("原版 jtop (jetson-stats) 状态", sections))
+
+    def _install_or_upgrade_jtop(self, mode: str, target_user: str, target_home: Path) -> int:
+        is_upgrade = mode == "upgrade"
+        action_label = "升级" if is_upgrade else "安装"
+        urls = JTOP_UPGRADE_URLS if is_upgrade else JTOP_INSTALL_URLS
+        jtop_ref = (self.args.jtop_ref or "").strip()
+
+        if not self._confirm(f"将从 rbonghi/jetson_stats 获取官方脚本并{action_label}原版 jtop（使用 uv 独立环境），继续吗？"):
+            return 0
+
+        if self.args.dry_run:
+            print(f"[预演] 下载官方{action_label}脚本: {urls[0]}")
+            env_hint = f"JTOP_REF={jtop_ref} " if jtop_ref else ""
+            if os.geteuid() == 0:
+                print(f"+ sudo -u {target_user} -H env {env_hint}bash <jtop_{mode}_script.sh>")
+            else:
+                print("+ sudo -v")
+                print(f"+ {env_hint}bash <jtop_{mode}_script.sh>")
+            print(f"+ sudo usermod -aG jtop {target_user}")
+            return 0
+
+        if not shutil.which("curl"):
+            print("未检测到 curl，请先安装 curl 或运行菜单 3（基础环境）。", file=sys.stderr)
+            return 1
+
+        script_path: Path | None = None
+        try:
+            script_path, used_url, err = _download_jtop_script(urls)
+            if not script_path:
+                print(err or f"下载 jtop 官方{action_label}脚本失败。", file=sys.stderr)
+                return 1
+            print(f"已获取官方{action_label}脚本: {used_url}")
+
+            env = os.environ.copy()
+            env["HOME"] = str(target_home)
+            env["PATH"] = f"{target_home / '.local' / 'bin'}:{env.get('PATH', '')}"
+            if jtop_ref:
+                env["JTOP_REF"] = jtop_ref
+
+            if os.geteuid() == 0:
+                # Upstream script refuses EUID==0; drop back to SUDO_USER cleanly.
+                os.chmod(script_path, 0o644)
+                cmd = ["sudo", "-u", target_user, "-H", "env", f"PATH={env['PATH']}"]
+                if jtop_ref:
+                    cmd.append(f"JTOP_REF={jtop_ref}")
+                cmd.extend(["bash", str(script_path)])
+                rc = self._run(cmd, timeout=900)
+            else:
+                if shutil.which("sudo"):
+                    rc = self._run(["sudo", "-v"], timeout=120)
+                    if rc != 0:
+                        return rc
+                rc = self._run(["bash", str(script_path)], timeout=900, env=env)
+            if rc != 0:
+                return rc
+        finally:
+            if script_path and script_path.exists():
+                try:
+                    script_path.unlink()
+                except OSError:
+                    pass
+
+        # Ensure target user belongs to jtop group so `jtop` works without sudo.
+        self._run(["usermod", "-aG", "jtop", target_user], sudo=True, timeout=30)
+
+        after = _detect_jtop_status(target_home)
+        print(f"\n原版 jtop {action_label}完成：")
+        print(f"  版本     : {after['version'] or '已安装'}")
+        print(f"  命令路径 : {after['bin_path'] or '/usr/local/bin/jtop'}")
+        print(f"  系统服务 : jtop.service ({after['service']})")
+        print("  运行方式 : 直接执行 `jtop`；如首次加入 jtop 用户组，请先执行 `newgrp jtop` 或重新登录。")
+        return 0
+
+    def _uninstall_jtop(self, target_home: Path, status: dict[str, object]) -> int:
+        if not status["installed"] and not status["venv_exists"] and status["service"] == "未安装":
+            print("当前未检测到已安装的原版 jtop，无需卸载。")
+            return 0
+        if not self._confirm("确认停止 jtop.service 并移除 /usr/local/bin/jtop 与 ~/.local/share/jtop 吗？（不影响 Web Jtop）"):
+            return 0
+
+        venv_dir = target_home / ".local" / "share" / "jtop"
+        commands = [
+            (["systemctl", "disable", "--now", "jtop.service"], True),
+            (["rm", "-f", "/etc/systemd/system/jtop.service", "/usr/local/bin/jtop"], True),
+            (["systemctl", "daemon-reload"], True),
+        ]
+        if venv_dir.exists() or self.args.dry_run:
+            commands.append((["rm", "-rf", str(venv_dir)], True))
+        for cmd, use_sudo in commands:
+            self._run(cmd, sudo=use_sudo, timeout=60)
+        print("原版 jtop 已卸载（jetson-web-jtop.service 未受影响）。")
+        return 0
+
     def _stress_duration_seconds(self) -> int:
         minutes = self.args.duration_minutes
         if minutes is None and sys.stdin.isatty() and not self.args.yes:
@@ -1036,6 +1199,86 @@ def switch_ubuntu_mirror(name: str) -> int:
     if not changed:
         print("未发现可修改的 Ubuntu 软件源；NVIDIA 源未作改动。")
     return 0
+
+
+def _resolve_jtop_target_user() -> tuple[str | None, Path | None, str]:
+    """Resolve the non-root user for upstream jetson_stats installer scripts."""
+    if os.geteuid() != 0:
+        try:
+            user = pwd.getpwuid(os.getuid()).pw_name
+        except KeyError:
+            user = os.environ.get("USER") or "jetson"
+        return user, Path.home(), ""
+    sudo_user = (os.environ.get("SUDO_USER") or "").strip()
+    if sudo_user and sudo_user != "root":
+        try:
+            entry = pwd.getpwnam(sudo_user)
+            return sudo_user, Path(entry.pw_dir), ""
+        except KeyError:
+            pass
+    return (
+        None,
+        None,
+        "rbonghi/jetson_stats 官方脚本禁止以纯 root 身份执行；请使用普通用户运行（需要时脚本内部会调用 sudo）。",
+    )
+
+
+def _detect_jtop_status(target_home: Path) -> dict[str, object]:
+    venv_dir = target_home / ".local" / "share" / "jtop"
+    venv_bin = venv_dir / "bin" / "jtop"
+    bin_path = shutil.which("jtop") or (
+        "/usr/local/bin/jtop" if Path("/usr/local/bin/jtop").exists()
+        else (str(venv_bin) if venv_bin.exists() else "")
+    )
+    version = _capture([bin_path, "--version"]) if bin_path else ""
+    if version:
+        version = version.splitlines()[0].strip()
+
+    unit_exists = Path("/etc/systemd/system/jtop.service").exists() or bool(
+        _capture(["systemctl", "list-unit-files", "jtop.service", "--no-legend"])
+    )
+    svc_state = _capture(["systemctl", "is-active", "jtop.service"]) if unit_exists else ""
+    service = svc_state or ("inactive" if unit_exists else "未安装")
+
+    web_unit = Path("/etc/systemd/system/jetson-web-jtop.service").exists()
+    web_svc = (_capture(["systemctl", "is-active", "jetson-web-jtop.service"]) or "inactive") if web_unit else "未安装"
+
+    return {
+        "installed": bool(bin_path),
+        "bin_path": bin_path,
+        "version": version,
+        "venv_dir": venv_dir,
+        "venv_exists": venv_dir.is_dir(),
+        "service": service,
+        "web_jtop_service": web_svc,
+    }
+
+
+def _download_jtop_script(urls: Sequence[str]) -> tuple[Path | None, str, str]:
+    """Download an upstream jetson_stats bash script with URL fallback and sanity check."""
+    fd, tmp_name = tempfile.mkstemp(prefix="jetson_test_jtop_", suffix=".sh")
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    last_err = ""
+    for url in urls:
+        res = subprocess.run(
+            ["curl", "-fsSL", "--connect-timeout", "15", "--max-time", "60", url, "-o", str(tmp_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode == 0 and tmp_path.is_file() and tmp_path.stat().st_size > 100:
+            head = tmp_path.read_text(encoding="utf-8", errors="replace")[:64]
+            if head.startswith("#!"):
+                return tmp_path, url, ""
+            last_err = f"下载内容不是有效 shell 脚本（{url}）"
+        else:
+            last_err = (res.stderr or "").strip() or f"curl exit {res.returncode} ({url})"
+    try:
+        tmp_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return None, "", f"下载 rbonghi/jetson_stats 官方脚本失败: {last_err}"
 
 
 def main(argv: Sequence[str] | None = None) -> int:

@@ -226,3 +226,57 @@ def test_web_jtop_action_defaults_to_port_1234(capsys):
     assert "--allow-control" in out_ctrl
     assert "--with-terminal" in out_ctrl
     assert "--install-service" in out_ctrl
+
+
+def test_jtop_action_auto_install_and_upgrade_dry_run(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr("factory_test.toolbox._resolve_jtop_target_user", lambda: ("jetson", tmp_path, ""))
+    monkeypatch.setattr(
+        "factory_test.toolbox._detect_jtop_status",
+        lambda home: {
+            "installed": False, "bin_path": "", "version": "",
+            "venv_dir": home / ".local/share/jtop", "venv_exists": False,
+            "service": "未安装", "web_jtop_service": "active",
+        },
+    )
+    args = parse_args(["--action", "jtop", "--dry-run", "--yes"])
+    assert Toolbox(args).run() == 0
+    out = capsys.readouterr().out
+    assert "install_jtop_torun_without_sudo.sh" in out
+    assert "usermod -aG jtop jetson" in out
+
+    # When already installed, auto mode switches to official upgrade script.
+    monkeypatch.setattr(
+        "factory_test.toolbox._detect_jtop_status",
+        lambda home: {
+            "installed": True, "bin_path": "/usr/local/bin/jtop", "version": "jtop 4.4.0",
+            "venv_dir": home / ".local/share/jtop", "venv_exists": True,
+            "service": "active", "web_jtop_service": "active",
+        },
+    )
+    assert Toolbox(parse_args(["--action", "jtop", "--dry-run", "--yes"])).run() == 0
+    out_up = capsys.readouterr().out
+    assert "upgrade-jtop.sh" in out_up
+
+
+def test_jtop_uninstall_and_root_guard(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr("factory_test.toolbox._resolve_jtop_target_user", lambda: ("jetson", tmp_path, ""))
+    monkeypatch.setattr(
+        "factory_test.toolbox._detect_jtop_status",
+        lambda home: {
+            "installed": True, "bin_path": "/usr/local/bin/jtop", "version": "jtop 4.4.0",
+            "venv_dir": home / ".local/share/jtop", "venv_exists": True,
+            "service": "active", "web_jtop_service": "active",
+        },
+    )
+    assert Toolbox(parse_args(["--action", "jtop", "--jtop-mode", "uninstall", "--dry-run", "--yes"])).run() == 0
+    out = capsys.readouterr().out
+    assert "systemctl disable --now jtop.service" in out
+    assert "/usr/local/bin/jtop" in out
+    assert "jetson-web-jtop.service 未受影响" in out
+
+    # Pure root without SUDO_USER is cleanly rejected.
+    monkeypatch.undo()
+    monkeypatch.setattr("factory_test.toolbox.os.geteuid", lambda: 0)
+    monkeypatch.delenv("SUDO_USER", raising=False)
+    assert Toolbox(parse_args(["--action", "jtop", "--dry-run", "--yes"])).run() == 2
+    assert "禁止以纯 root 身份执行" in capsys.readouterr().err
